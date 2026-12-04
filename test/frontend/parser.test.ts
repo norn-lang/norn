@@ -22,6 +22,35 @@ test("literals", () => {
   assert.deepEqual(item(`doc"spec#syntax"`), { kind: "RefLiteral", refKind: "doc", value: "spec#syntax" });
 });
 
+test("compact participant key:value syntax lowers to the same AST as ~key=\"value\"", () => {
+  assert.deepEqual(
+    item(`@claude(repo:LambdaLabsHQ/xmatrix, model:opus, effort:high, goal:"fix bug")`),
+    item(`@claude(~repo="LambdaLabsHQ/xmatrix", ~model="opus", ~effort="high", ~goal="fix bug")`),
+  );
+  assert.deepEqual(
+    item(`@auto(machine:550e8400-e29b-41d4-a716-446655440000, model:claude-opus-2026-05-01, pwd:/Users/daniel/dev, param.fast:on)`),
+    participant("auto", null, [
+      labelled("machine", str("550e8400-e29b-41d4-a716-446655440000")),
+      labelled("model", str("claude-opus-2026-05-01")),
+      labelled("pwd", str("/Users/daniel/dev")),
+      labelled("param.fast", str("on")),
+    ]),
+  );
+  assert.deepEqual(
+    item(`@claude(repo:(myRepo), goal:\`fix \${issue}\`, ~effort="high")`),
+    participant("claude", null, [
+      labelled("repo", id("myRepo")),
+      labelled("goal", { kind: "TemplateLiteral", strings: ["fix ", ""], expressions: [id("issue")] }),
+      labelled("effort", str("high")),
+    ]),
+  );
+  assert.deepEqual(
+    item(`run(@claude(repo:acme/api, model:opus), "ship")`),
+    call(id("run"), participant("claude", null, [labelled("repo", str("acme/api")), labelled("model", str("opus"))]), str("ship")),
+  );
+  assert.ok(parseErrors(`@claude(repo:)`).some((diag) => diag.message.includes("expected a value after 'repo:'")));
+});
+
 test("templates alternate text and interpolations", () => {
   assert.deepEqual(item("`plain`"), { kind: "TemplateLiteral", strings: ["plain"], expressions: [] });
   assert.deepEqual(item("`Verify ${release.version} on ${host->name}`"), {
