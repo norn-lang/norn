@@ -51,6 +51,40 @@ test("compact participant key:value syntax lowers to the same AST as ~key=\"valu
   assert.ok(parseErrors(`@claude(repo:)`).some((diag) => diag.message.includes("expected a value after 'repo:'")));
 });
 
+test("unparenthesized participant key:value syntax lowers identically across expressions", () => {
+  assert.deepEqual(
+    item(`@claude repo:LambdaLabsHQ/xmatrix model:opus effort:high goal:"fix bug"`),
+    item(`@claude(~repo="LambdaLabsHQ/xmatrix", ~model="opus", ~effort="high", ~goal="fix bug")`),
+  );
+  assert.deepEqual(
+    item(`ask(@claude repo:acme/api model:opus effort:high, "ship")->wait`),
+    item(`ask(@claude(~repo="acme/api", ~model="opus", ~effort="high"), "ship")->wait`),
+  );
+  assert.deepEqual(
+    item(`routine(~every=1d, ~who=@auto repo:o/r model:opus, ~otherwise=@claude repo:o/r, "check")`),
+    item(`routine(~every=1d, ~who=@auto(~repo="o/r", ~model="opus"), ~otherwise=@claude(~repo="o/r"), "check")`),
+  );
+  assert.deepEqual(
+    item(`[@claude model:opus, @codex effort:high]`),
+    item(`[@claude(~model="opus"), @codex(~effort="high")]`),
+  );
+  assert.deepEqual(
+    item(`{ who: @claude model:opus, backup: @auto machine:Mac }`),
+    item(`{ who: @claude(~model="opus"), backup: @auto(~machine="Mac") }`),
+  );
+  assert.deepEqual(
+    item(`@claude repo:(myRepo) goal:\`fix \${issue}\` effort:high`),
+    item(`@claude(~repo=myRepo, ~goal=\`fix \${issue}\`, ~effort="high")`),
+  );
+  assert.deepEqual(
+    item(`@claude model:opus->notify`),
+    item(`@claude(~model="opus")->notify`),
+  );
+  // Newline terminates unparenthesized participant attributes cleanly.
+  assert.equal(parseOk(`let w = @claude\n{ repo: "other" }`).body.length, 2);
+  assert.ok(parseErrors(`ask(@claude repo:, "ship")`).some((diag) => diag.message.includes("expected a value after 'repo:'")));
+});
+
 test("templates alternate text and interpolations", () => {
   assert.deepEqual(item("`plain`"), { kind: "TemplateLiteral", strings: ["plain"], expressions: [] });
   assert.deepEqual(item("`Verify ${release.version} on ${host->name}`"), {
