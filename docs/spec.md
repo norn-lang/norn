@@ -472,7 +472,7 @@ libraries, and a host says what holds for each thing of a kind.
 open Std
 type site = {domain: string}
 each(Holds.kind("page", "site"), h =>
-  every(1d)->forEach(~key="daily", _ => switch Holds.sample(h) {
+  every(1d)->forEach(_ => switch Holds.sample(h) {
   | Some(s) => ignore(run(@claude, `Report on ${s.domain}`)->wait)
   | None => ()
   }))
@@ -908,30 +908,21 @@ program and starting again would ask everyone the same things twice.
   program if a later pass reaches it. This rule exists because turning two
   parallel requests into a sequence would otherwise cancel the second and
   issue it again later.
-- **A changed text is a new request.** A request without `~key` is found by
-  what it asks of whom; whoever applies the edit may declare that it continues
-  an existing one, and the declaration is a ledger entry.
-- **A key names a slot, not a consent.** `ask`, `confirm`, `choose`, `run` and
-  `judge` take `~key`: the request is then found by its scope and key alone, so
-  the preview shows an edit to it as a revision of that slot. An answer holds
-  only for the terms it answered: its text, options, participant, `~about`,
-  `~context` and `form`. When the program asks a keyed slot on other terms, the
-  old request is superseded: an open one is cancelled, an answered one keeps its
-  answer in the ledger, and a new request is opened in its place. A card is
-  never rewritten in place. `~by` is not a term, so moving it amends.
-- **An upgrade is an edit.** A new version of the language, the evaluator or
-  the standard library is applied the same way. A program whose difference is
-  not empty stops with a notice to its author, and does not go on silently.
-- **One request per address in a scope.** The address of a request is its
-  scope and either its key or what it asks of whom; evaluation order is never
-  part of it. Two requests at one address in one scope, whether open together
-  or one after the other, are a program error. A program that asks the same
-  thing more than once gives each request its own `~key` (an attempt number in
-  a recursion, for example) or asks it in its own scope (each round of a
-  `forEach` is one). The checker refuses two such requests in the same scope
-  when they share a `~key` or statically resolve to the same request
-  (`same-request`). A ledger started before this rule
-  keeps numbering repeats so its program goes on, and each pass reports them.
+- **Continuation snapshots, no `~key`.** A running program suspends its
+  delimited continuation (stack frames and lexical environments) directly in the
+  ledger whenever it waits on an effect (`identityScheme: 3`). When an answer,
+  timer, or event arrives, execution resumes from the suspended frame without
+  replaying from the top. Every request, `spawn`, and `forEach` receives its own
+  monotonic execution identity, so calling the same helper twice, retrying in a
+  `switch` fallback, or recursing requires no `~key` and preserves full
+  functional composability.
+- **Version-boundary edits.** When a running program's source is edited, any
+  in-flight round or open request finishes cleanly on its pinned code snapshot;
+  once no work is in flight (or immediately when edited between rounds), the
+  runtime transitions to the new code while carrying over standing loop cursors
+  so neither past ticks nor handled occurrences replay.
+- **Legacy v1/v2 ledgers.** Ledgers started before continuation snapshots keep
+  their replay semantics intact for backward compatibility.
 
 **What this costs.** A pass reads the whole history of its program, and the
 evaluator must give the same result across versions, or upgrades must be

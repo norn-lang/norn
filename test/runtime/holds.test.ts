@@ -16,7 +16,7 @@ const SITE = holdKind("page", "site");
 const daily = `open Std
 type site = {domain: string}
 each(Holds.kind("page", "site"), h =>
-  every(1d)->forEach(~key="daily", _ => switch Holds.sample(h) {
+  every(1d)->forEach(_ => switch Holds.sample(h) {
   | Some(s) => ignore(run(@claude, \`Report on \${s.domain}\`)->wait)
   | None => ()
   }))`;
@@ -93,14 +93,14 @@ test("each -> spawn -> Events.events exposes the nested stream in pass.listening
 type service = {project: string}
 type issue = {summary: string}
 let issues: Events.kind<issue> = Events.kind("sentry", "issue.created")
-each(~key="services", Holds.kind("page", "service"), h => switch Holds.sample(h) {
+each(Holds.kind("page", "service"), h => switch Holds.sample(h) {
 | Some(start) =>
   let sentry = spawn(() =>
-    Events.events(issues, ~source=\`sentry:\${start.project}\`)->forEach(~key="pushed", ~each=Queue, e => switch Holds.sample(h) {
+    Events.events(issues, ~source=\`sentry:\${start.project}\`)->forEach(~each=Queue, e => switch Holds.sample(h) {
     | Some(s) => ignore(run(@claude, \`Fix \${s.project}: \${e.data.summary}\`)->wait)
     | None => ()
     }))
-  every(6h)->forEach(~key="pulled", _ => ())
+  every(6h)->forEach(_ => ())
   ignore(sentry->wait)
 | None => ()
 })`;
@@ -139,12 +139,12 @@ each(~key="services", Holds.kind("page", "service"), h => switch Holds.sample(h)
 test("sibling spawn does not inherit scope or loop stack when an earlier spawn suspends inside forEach", () => {
   const source = `open Std
 type site = {domain: string}
-let overview = spawn(~key="overview", () =>
-  every(1d, ~from=2026-11-26T15:00:00Z)->forEach(~key="overview", _ =>
+let overview = spawn(() =>
+  every(1d, ~from=2026-11-26T15:00:00Z)->forEach(_ =>
     ignore(run(@claude, "Overview", ~by=4h)->wait)))
-let reports = spawn(~key="reports", () =>
+let reports = spawn(() =>
   each(Holds.kind("page", "site"), h =>
-    every(1d, ~from=2026-11-26T14:22:00Z)->forEach(~key="round", _ => switch Holds.sample(h) {
+    every(1d, ~from=2026-11-26T14:22:00Z)->forEach(_ => switch Holds.sample(h) {
     | Some(s) => ignore(run(@claude, \`Report \${s.domain}\`, ~by=8h)->wait)
     | None => ()
     })))
@@ -196,9 +196,9 @@ type site = {domain: string}
 each(Holds.kind("page", "site"), h => switch Holds.sample(h) {
 | Some(s) =>
   if s.domain == "a.example" {
-    every(1d)->forEach(~key="round", _ => within(1h, () => ignore(run(@claude, "Slow A", ~by=8h)->wait)))
+    every(1d)->forEach(_ => within(1h, () => ignore(run(@claude, "Slow A", ~by=8h)->wait)))
   } else {
-    every(1d)->forEach(~key="round", _ => ignore(run(@claude, "Normal B", ~by=8h)->wait))
+    every(1d)->forEach(_ => ignore(run(@claude, "Normal B", ~by=8h)->wait))
   }
 | None => ()
 })`;

@@ -79,80 +79,43 @@ test("elaborate writes each run's form into a copy of the program", () => {
   assert.match(elaborated, /Flawed/);
 });
 
-test("two requests that ask the same participant for the same thing must be told apart", () => {
-  const twice = `ignore(ask(@alice, "OK?")->wait)\nignore(ask(@alice, "OK?", ~by=1h)->wait)`;
-  assert.match(message(twice, "same-request"), /the one at 1:8.*~about/);
-  // What each is about, another participant, other words or a computed text tell them apart.
-  reports(`let pr = merged("acme/api#1")->wait
-ignore(ask(@alice, "OK?", ~about=pr)->wait)
-ignore(ask(@alice, "OK?")->wait)
-ignore(ask(@bob, "OK?")->wait)
-ignore(confirm(@alice, "OK?")->wait)
-let again = n => ask(@alice, \`OK \${n->show}?\`)->wait
-ignore(again(1))
-ignore(again(2))`);
-});
+test("repeated identical requests in one scope check cleanly without ~key", () => {
+  reports(`ignore(ask(@alice, "OK?")->wait)
+ignore(ask(@alice, "OK?", ~by=1h)->wait)
+ignore(judge("Ready?")->wait)
+ignore(judge("Ready?")->wait)`);
 
-test("same-request catches immutable let aliases, pure expressions in switch fallback, duplicate ~key, and duplicate judge", () => {
-  // Exact production stability pattern: two aliases for @auto(~repo=...) and shared `task ++ why` across switch scrutinee + fallback arm.
-  const stabilityBroken = `let task = "Run stability check"
+  // Exact production stability fallback pattern: same @auto participant and shared `task ++ why` check cleanly with no ~key.
+  reports(`let task = "Run stability check"
 let anyone = @auto(~repo="LambdaLabsHQ/xmatrix")
 let fallback = @auto(~repo="LambdaLabsHQ/xmatrix")
-every(1d)->forEach(~key="stability", each => {
+every(1d)->forEach(each => {
   let why = switch each { | _ => "daily" }
   switch run(anyone, task ++ why, ~by=8h)->wait {
   | Answered(r) => Answered(r)
   | _ => run(fallback, task ++ why, ~by=8h)->wait
   }
-})`;
-  assert.match(message(stabilityBroken, "same-request"), /give each its own ~key/);
-
-  // Giving each request its own ~key satisfies the static check.
-  reports(`let task = "Run stability check"
-let anyone = @auto(~repo="LambdaLabsHQ/xmatrix")
-let fallback = @auto(~repo="LambdaLabsHQ/xmatrix")
-every(1d)->forEach(~key="stability", each => {
-  let why = switch each { | _ => "daily" }
-  switch run(anyone, task ++ why, ~key="primary", ~by=8h)->wait {
-  | Answered(r) => Answered(r)
-  | _ => run(fallback, task ++ why, ~key="fallback", ~by=8h)->wait
-  }
 })`);
 
-  // Duplicate ~key in the same scope is caught even when participant/text/verb differ.
-  assert.match(
-    message(`ignore(run(@alice, "First", ~key="step")->wait)\nignore(ask(@bob, "Second", ~key="step")->wait)`, "same-request"),
-    /uses the same ~key as the one at 1:8/,
-  );
+  // Pure functional helper invoked twice in one scope checks cleanly with no ~key.
+  reports(`let tryOnce = () => run(@auto, "Check")->wait
+switch tryOnce() {
+| Answered(r) => Answered(r)
+| _ => tryOnce()
+}`);
+});
 
-  // Duplicate ~key through let aliases is caught.
+test("~key is rejected as removed with a continuation hint unless legacyKey is enabled", () => {
   assert.match(
-    message(`let k1 = "same"\nlet k2 = "same"\nignore(run(@alice, "A", ~key=k1)->wait)\nignore(run(@bob, "B", ~key=k2)->wait)`, "same-request"),
-    /uses the same ~key as the one at 3:8/,
+    message(`ignore(run(@alice, "First", ~key="step")->wait)`, "unknown-label"),
+    /~key was removed: Norn suspends continuations directly/u,
   );
-
-  // Duplicate judge in the same scope is caught.
   assert.match(
-    message(`ignore(judge("Ready?")->wait)\nignore(judge("Ready?")->wait)`, "same-request"),
-    /asks the same thing as the one at 1:8.*~key/,
+    message(`every(1d)->forEach(~key="daily", _ => ())`, "unknown-label"),
+    /~key was removed/u,
   );
-
-  // Participant attribute order does not mask identical participants.
   assert.match(
-    message(`ignore(run(@auto(~repo="a", ~model="m"), "Check")->wait)\nignore(run(@auto(~model="m", ~repo="a"), "Check")->wait)`, "same-request"),
-    /give each its own ~key/,
+    message(`ignore(spawn(~key="bg", () => ())->wait)`, "unknown-label"),
+    /~key was removed/u,
   );
-
-  // Mutually exclusive branches and separate scopes do not false-positive.
-  reports(`let urgent = true
-ignore(if urgent { run(@auto, "Check", ~by=1h)->wait } else { run(@auto, "Check", ~by=4h)->wait })
-let mode = 1
-ignore(switch mode {
-| 1 => ask(@alice, "Deploy?", ~by=1h)->wait
-| _ => ask(@alice, "Deploy?", ~by=4h)->wait
-})
-let a = () => run(@auto, "Isolated")->wait
-let b = () => run(@auto, "Isolated")->wait
-ignore(a)
-ignore(b)`);
 });

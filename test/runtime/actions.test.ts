@@ -223,7 +223,7 @@ test("a read is one request of the host, answered at once with nothing to admit,
   const source = `type query = {target: string, text: string}
 type answer = {summary: string, rows: json}
 let q: Actions.action<query, answer> = Actions.action("cloudflare", "query_database")
-every(30m)->forEach(~key="check", _ => switch Actions.read(q, {target: "db", text: "SELECT 1"})->wait {
+every(30m)->forEach(_ => switch Actions.read(q, {target: "db", text: "SELECT 1"})->wait {
 | Answered(a) => if a.summary == "bad" { ignore(run(@claude, "fix it")->wait) } else { () }
 | _ => ()
 })`;

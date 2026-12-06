@@ -49,14 +49,14 @@ test("backlog A, B, C: v1 refuses unsupported Queue; v2 Queue, Batch, Together, 
   const streamVal = { type: "source" as const, kind: "stream" as const, name: "alert", args: [text("q")], labels: {} };
 
   // 1. v1 ledger rejects ~each=Queue instead of silently dropping A and B.
-  const queueCode = compileChecked(`alert("q")->forEach(~key="q", ~each=Queue, msg => ask(@alice, msg)->wait)`);
+  const queueCode = compileChecked(`alert("q")->forEach(~each=Queue, msg => ask(@alice, msg)->wait)`);
   const v1Ledger = emptyLedger(0, { identityScheme: 1 });
   const v1Pass = evaluate(queueCode, v1Ledger, 0);
   assert.equal(v1Pass.status, "failed");
   assert.match(v1Pass.error ?? "", /identityScheme 2/u);
 
   // 2. v2 ~each=Batch freezes [A, B, C] and delivers ALL THREE in order without dropping A or B.
-  const batchCode = compileChecked(`alert("q")->forEach(~key="b", ~each=Batch, msg => ask(@alice, msg)->wait)`);
+  const batchCode = compileChecked(`alert("q")->forEach(~each=Batch, msg => ask(@alice, msg)->wait)`);
   const bLedger = emptyLedger(0);
   evaluate(batchCode, bLedger, 0);
   occur(bLedger, streamVal, text("A"), 10);
@@ -72,7 +72,7 @@ test("backlog A, B, C: v1 refuses unsupported Queue; v2 Queue, Batch, Together, 
   assert.equal(bp3.opened[0]!.text, "C");
 
   // 3. v2 ~each=Together runs A, B, C concurrently, survives JSON restart, and seals independently.
-  const togetherCode = compileChecked(`alert("q")->forEach(~key="t", ~each=Together, msg => ask(@alice, msg)->wait)`);
+  const togetherCode = compileChecked(`alert("q")->forEach(~each=Together, msg => ask(@alice, msg)->wait)`);
   let tLedger = emptyLedger(0);
   evaluate(togetherCode, tLedger, 0);
   occur(tLedger, streamVal, text("A"), 10);
@@ -92,7 +92,7 @@ test("backlog A, B, C: v1 refuses unsupported Queue; v2 Queue, Batch, Together, 
 
   // 4. v2 ~each=Latest with ~per collapses per partition key without dropping distinct keys.
   const perCode = compileChecked(`
-    alert("q")->forEach(~key="p", ~each=Latest, ~per=m => String.slice(m, 0, 1), msg => ask(@alice, msg)->wait)
+    alert("q")->forEach(~each=Latest, ~per=m => String.slice(m, 0, 1), msg => ask(@alice, msg)->wait)
   `);
   const pLedger = emptyLedger(0);
   evaluate(perCode, pLedger, 0);

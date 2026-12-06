@@ -34,15 +34,15 @@ const DAY = 24 * HOUR;
 test("Step 5: merge satisfies identity with never(), associativity, and homogeneous dispatch", () => {
   const src1 = `
     open Std
-    alert("a")->merge(never())->forEach(~key="m", ~each=Queue, msg => ask(@alice, msg)->wait)
+    alert("a")->merge(never())->forEach(~each=Queue, msg => ask(@alice, msg)->wait)
   `;
   const src2 = `
     open Std
-    alert("a")->merge(alert("b"))->merge(deploy("c"))->forEach(~key="m3", ~each=Queue, msg => ask(@alice, msg)->wait)
+    alert("a")->merge(alert("b"))->merge(deploy("c"))->forEach(~each=Queue, msg => ask(@alice, msg)->wait)
   `;
   const src3 = `
     open Std
-    alert("a")->merge(alert("b")->merge(deploy("c")))->forEach(~key="m3", ~each=Queue, msg => ask(@alice, msg)->wait)
+    alert("a")->merge(alert("b")->merge(deploy("c")))->forEach(~each=Queue, msg => ask(@alice, msg)->wait)
   `;
 
   const code1 = compileChecked(src1, { withHost: true });
@@ -75,7 +75,7 @@ test("Step 5: scan accumulates pure state across occurrences and timed attaches 
     alert("ci")
       ->scan(0, (count, msg) => if count + 1 >= 3 { (0, Some(msg)) } else { (count + 1, None) })
       ->timed
-      ->forEach(~key="flaky", ~each=Queue, item => ask(@alice, \`\${item.value}@\${item.at->show}\`)->wait)
+      ->forEach(~each=Queue, item => ask(@alice, \`\${item.value}@\${item.at->show}\`)->wait)
   `;
   const code = compileChecked(src, { withHost: true });
   const ledger = emptyLedger(0);
@@ -113,7 +113,7 @@ test("Step 5: mapRequest preserves request handle and transforms answer on wait"
 
 test("Step 5: forEach ~each=Queue processes FIFO and ~each=Restart cancels active round on newer event", () => {
   const queueSrc = `
-    alert("q")->forEach(~key="q", ~each=Queue, msg => ask(@alice, msg)->wait)
+    alert("q")->forEach(~each=Queue, msg => ask(@alice, msg)->wait)
   `;
   const qCode = compileChecked(queueSrc, { withHost: true });
   const qLedger = emptyLedger(0);
@@ -128,7 +128,7 @@ test("Step 5: forEach ~each=Queue processes FIFO and ~each=Restart cancels activ
   assert.equal(qp2.opened[0]!.text, "second");
 
   const restartSrc = `
-    alert("r")->forEach(~key="r", ~each=Restart, msg => ask(@alice, msg)->wait)
+    alert("r")->forEach(~each=Restart, msg => ask(@alice, msg)->wait)
   `;
   const rCode = compileChecked(restartSrc, { withHost: true });
   const rLedger = emptyLedger(0);
@@ -149,7 +149,7 @@ test("Step 5: forEach ~each=Queue processes FIFO and ~each=Restart cancels activ
 
 test("Step 5: spawn isolates child scope and auto-cancels child open requests on cancel or completion", () => {
   const src = `
-    let child = spawn(~key="review", () => {
+    let child = spawn(() => {
       let a = ask(@alice, "Subtask A")
       let b = ask(@bob, "Subtask B")
       let (winner, reply) = first([a, b])
@@ -174,7 +174,7 @@ test("Step 5: spawn isolates child scope and auto-cancels child open requests on
 
   // Also test parent explicitly calling cancel(child).
   const cancelSrc = `
-    let child = spawn(~key="bg", () => ask(@alice, "Long job")->wait)
+    let child = spawn(() => ask(@alice, "Long job")->wait)
     cancel(child)
     "done"
   `;

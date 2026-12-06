@@ -86,7 +86,7 @@ until(1)`);
   assert.equal(Object.keys(ledger.requests).length, 2);
 });
 
-test("asking the same thing twice in one scope is a program error, even one after the other", () => {
+test("asking the same thing twice in a recursive loop works natively without ~key (continuation)", () => {
   const code = program(`let rec until = () => switch ask(@alice, "Is it fixed?")->wait {
 | Answered("yes") => Answered("fixed")
 | _ => until()
@@ -94,16 +94,36 @@ test("asking the same thing twice in one scope is a program error, even one afte
 until()`);
   const ledger = emptyLedger();
   evaluate(code, ledger, 0);
+  const firstId = open(ledger)[0].id;
+  settle(ledger, firstId, "@alice", answered(text("not yet")), 1);
+  const pass = evaluate(code, ledger, 1);
+  assert.equal(pass.status, "waiting");
+  assert.equal(pass.opened.length, 1);
+  assert.notEqual(pass.opened[0]!.id, firstId);
+  settle(ledger, pass.opened[0]!.id, "@alice", answered(text("yes")), 2);
+  const done = evaluate(code, ledger, 2);
+  assert.equal(done.status, "completed");
+  assert.deepEqual(done.result, variant("Answered", text("fixed")));
+});
+
+test("legacy v2: asking the same thing twice in one scope is a program error, even one after the other", () => {
+  const code = program(`let rec until = () => switch ask(@alice, "Is it fixed?")->wait {
+| Answered("yes") => Answered("fixed")
+| _ => until()
+}
+until()`);
+  const ledger = emptyLedger(0, { identityScheme: 2 });
+  evaluate(code, ledger, 0);
   settle(ledger, open(ledger)[0].id, "@alice", answered(text("not yet")), 1);
   const pass = evaluate(code, ledger, 1);
   assert.equal(pass.status, "failed");
   assert.match(pass.error ?? "", /give each its own ~key/u);
 });
 
-test("a plan edited while it runs keeps every request it still makes", () => {
+test("legacy v2: a plan edited while it runs keeps every request it still makes", () => {
   const v1 = program(`confirm(@alice, "Ship?")->wait?
 run(@codex, "Ship it")->wait`);
-  const ledger = emptyLedger();
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(v1, ledger, 0);
   const question = structuredClone(open(ledger)[0]);
 
@@ -122,12 +142,12 @@ run(@codex, \`Ship it with \${(notes->wait?).text}\`)->wait`);
   assert.equal(open(ledger).length, 2);
 });
 
-test("an edit never cancels work in progress by itself", () => {
+test("legacy v2: an edit never cancels work in progress by itself", () => {
   const parallel = program(`let a = run(@claude, "Part one")
 let b = run(@codex, "Part two")
 a->wait?
 b->wait`);
-  const ledger = emptyLedger();
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(parallel, ledger, 0);
   const two = structuredClone(Object.values(ledger.requests).find(r => r.holder === "@codex")!);
 
@@ -152,13 +172,13 @@ test("a change of code identity that changes no request is an empty difference",
   const original = program(decision);
   evaluate(original, ledger, 0);
   const upgraded = program(`// Reformatted by a newer toolchain.\n${decision}\n`);
-  assert.notEqual(upgraded.id, original.id); // A ledger holds no code identity to refuse.
+  assert.notEqual(upgraded.id, original.id);
   const pass = evaluate(upgraded, ledger, 5, { commit: false });
   assert.deepEqual([pass.opened, pass.unreached, pass.cancelled, pass.rescheduled], [[], [], [], []]);
 });
 
-test("moving a deadline amends the same request", () => {
-  const ledger = emptyLedger();
+test("legacy v2: moving a deadline amends the same request", () => {
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(program(`confirm(@alice, "Ship?", ~by=1h)->wait`), ledger, 0);
   const pass = evaluate(program(`confirm(@alice, "Ship?", ~by=2h)->wait`), ledger, 10);
   assert.deepEqual(pass.opened, []);
@@ -186,7 +206,7 @@ say(doc"ops#machines", reply?)`);
   assert.deepEqual(evaluate(code, ledger, HOUR + 3).said, []); // Said once.
 });
 
-test("a standing duty re-arms from the ledger and reports a failed round to its author", () => {
+test("a standing duty re-arms from its continuation and reports a failed round to its author", () => {
   const code = program(`every(1d)->forEach(_ => run(@auto, "Daily round")->wait)`);
   const ledger = emptyLedger();
   const DAY = 24 * HOUR;
@@ -196,7 +216,8 @@ test("a standing duty re-arms from the ledger and reports a failed round to its 
   const pass = evaluate(code, ledger, DAY + 5);
   assert.equal(pass.status, "waiting");
   assert.equal(pass.nextDue, 2 * DAY);
-  assert.equal(Object.keys(ledger.entries).filter(k => k.startsWith("report:")).length, 1);
+  assert.equal(pass.log.filter(step => step.kind === "handlerFailed").length, 1);
+  assert.equal(evaluate(code, ledger, DAY + 6).log.filter(step => step.kind === "handlerFailed").length, 0);
 });
 
 test("two deadlines at one instant: the request's own comes first, and an answer at the wait's deadline loses", () => {
@@ -245,8 +266,8 @@ test("a program that never waits fails in the open", () => {
   assert.match(pass.error!, /too long/);
 });
 
-test("an identical question put in front cannot take over an answer: addresses are unique in a scope", () => {
-  const ledger = emptyLedger();
+test("legacy v2: an identical question put in front cannot take over an answer: addresses are unique in a scope", () => {
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(program(`ask(@alice, "OK?")->wait?
 run(@codex, "Go")->wait`), ledger, 0);
   settle(ledger, open(ledger)[0].id, "@alice", answered(text("ok for stage one")), 1);
@@ -262,8 +283,8 @@ run(@codex, \`Go: \${early}\`)->wait`), ledger, 3);
   assert.equal(keyed.status, "waiting");
 });
 
-test("a keyed request asked on other terms is asked anew: an answer holds only for the terms it answered", () => {
-  const ledger = emptyLedger();
+test("legacy v2: a keyed request asked on other terms is asked anew: an answer holds only for the terms it answered", () => {
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(program(`confirm(@daniel, "Spend $50 on DataForSEO?", ~key="budget")->wait?`), ledger, 0);
   const first = open(ledger)[0];
   settle(ledger, first.id, "@daniel", answered(variant("Yes")), 1);
@@ -274,8 +295,8 @@ test("a keyed request asked on other terms is asked anew: an answer holds only f
   assert.equal(ledger.requests[first.id]!.reply?.tag, "Answered");
 });
 
-test("an open keyed request on new terms is withdrawn and asked again, never rewritten in place", () => {
-  const ledger = emptyLedger();
+test("legacy v2: an open keyed request on new terms is withdrawn and asked again, never rewritten in place", () => {
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(program(`confirm(@daniel, "Spend $50?", ~key="budget")->wait?`), ledger, 0);
   const first = open(ledger)[0];
   const pass = evaluate(program(`confirm(@daniel, "Spend $50,000?", ~key="budget")->wait?`), ledger, 1);
@@ -286,8 +307,8 @@ test("an open keyed request on new terms is withdrawn and asked again, never rew
   assert.equal(open(ledger)[0].text, "Spend $50,000?");
 });
 
-test("moving a keyed request's deadline amends the same request", () => {
-  const ledger = emptyLedger();
+test("legacy v2: moving a keyed request's deadline amends the same request", () => {
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(program(`confirm(@daniel, "Ship?", ~key="ship", ~by=1h)->wait?`), ledger, 0);
   const first = open(ledger)[0];
   const pass = evaluate(program(`confirm(@daniel, "Ship?", ~key="ship", ~by=3h)->wait?`), ledger, 1);
@@ -297,8 +318,8 @@ test("moving a keyed request's deadline amends the same request", () => {
   assert.equal(open(ledger)[0].by, 3 * HOUR);
 });
 
-test("a ledger started before unique addresses keeps numbering repeats and reports them", () => {
-  const ledger = emptyLedger();
+test("legacy v2: a ledger started before unique addresses keeps numbering repeats and reports them", () => {
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   delete ledger.uniqueAddresses;
   const code = program(`let rec until = () => switch ask(@alice, "Is it fixed?")->wait {
 | Answered("yes") => Answered("fixed")
@@ -313,8 +334,8 @@ until()`);
   assert.equal(Object.keys(ledger.requests).length, 2);
 });
 
-test("a request recorded with a numbered address is found at its unique address", () => {
-  const ledger = emptyLedger();
+test("legacy v2: a request recorded with a numbered address is found at its unique address", () => {
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   const code = program(`confirm(@alice, "Ship?")->wait?`);
   evaluate(code, ledger, 0);
   const request = open(ledger)[0];
@@ -479,11 +500,17 @@ test("a loop does not go back over the occurrences it has handled, whatever its 
   const reworded = evaluate(code, ledger, 3 * HOUR + 3);
   assert.deepEqual([reworded.status, reworded.opened.length, reworded.nextDue], ["waiting", 0, 4 * HOUR]);
   assert.deepEqual(evaluate(code, ledger, 4 * HOUR).opened.map(request => request.text), ["audit, and read the changelog"]);
-  // Reworded while a round is out: the round is asked in the new words, and the old request is no longer the program's.
+  // Reworded while a round is out: in-flight round finishes on its pinned code undisturbed, and the next round uses the new words.
   code = daily("audit only");
   const during = evaluate(code, ledger, 4 * HOUR + 1);
   assert.deepEqual([during.opened.map(request => request.text), during.unreached.map(request => request.text)],
-    [["audit only"], ["audit, and read the changelog"]]);
+    [[], []]);
+  const [inFlight] = open(ledger);
+  assert.equal(inFlight.text, "audit, and read the changelog");
+  assert.ok(settle(ledger, inFlight.id, "@claude", answered(report("done")), 4 * HOUR + 2));
+  const afterSettle = evaluate(code, ledger, 4 * HOUR + 2);
+  assert.equal(afterSettle.nextDue, 5 * HOUR);
+  assert.deepEqual(evaluate(code, ledger, 5 * HOUR).opened.map(request => request.text), ["audit only"]);
 });
 
 test("every counts its beat from the time it is given: the first tick is at that time, and later ones a whole period after", () => {
