@@ -5,7 +5,7 @@ import { checkSource, elaborate } from "../../src/frontend/check/index.ts";
 import { referenceOptions } from "../../src/frontend/check/node.ts";
 import { parse } from "../../src/frontend/parser.ts";
 import { compile } from "../../src/runtime/code.ts";
-import { emptyLedger, evaluate, hold, holdKind, occur, settle, type Ledger } from "../../src/runtime/ledger.ts";
+import { compactConsumedOccurrences, emptyLedger, evaluate, hold, holdKind, occur, settle, type Ledger } from "../../src/runtime/ledger.ts";
 import { text, variant, type Value } from "../../src/runtime/value.ts";
 import { HOUR, stream } from "./helpers.ts";
 
@@ -233,4 +233,64 @@ test("stream ~each=Restart unwinds continuation frames cleanly and restarts on n
   const p2 = evaluate(code, ledger, 20);
   assert.equal(ledger.requests[firstId]!.reply?.tag, "Cancelled");
   assert.deepEqual(p2.opened.map(r => r.text), ["triage:e2"]);
+});
+
+test("continuation v3 forEach compacts filter-rejected and consumed occurrences while buffering mid-round arrivals", () => {
+  const code = compileChecked(`ciFailed("acme/api")
+  ->filterMap(msg => if String.startsWith(msg, "prod:") { Some(msg) } else { None })
+  ->forEach(~each=Latest, msg => ask(@alice, "handle " ++ msg)->wait)`);
+  const ci = stream("ciFailed", text("acme/api"));
+  let ledger = emptyLedger(0);
+  evaluate(code, ledger, 0);
+
+  // 10 rejected events are compacted immediately.
+  for (let i = 1; i <= 10; i++) {
+    occur(ledger, ci, text(`dev:${i}`), i * 10);
+    const p = evaluate(code, ledger, i * 10);
+    assert.equal(p.opened.length, 0);
+    assert.equal(ledger.occurrences.length, 0);
+    assert.equal(ledger.occurrenceOffset, i);
+  }
+
+  // Matching event opens a round and compacts itself once consumed by the active round.
+  occur(ledger, ci, text("prod:1"), 200);
+  const p1 = evaluate(code, ledger, 200);
+  assert.deepEqual(p1.opened.map(r => r.text), ["handle prod:1"]);
+  assert.equal(ledger.occurrences.length, 0);
+  assert.equal(ledger.occurrenceOffset, 11);
+
+  // Events arriving mid-round stay buffered until the round settles.
+  occur(ledger, ci, text("dev:11"), 210);
+  evaluate(code, ledger, 210);
+  occur(ledger, ci, text("prod:2"), 220);
+  evaluate(code, ledger, 220);
+  assert.equal(ledger.occurrences.length, 2);
+  assert.equal(ledger.occurrenceOffset, 11);
+
+  // Settling round 1 consumes prod:2 and compacts both buffered events.
+  ledger = restart(ledger);
+  assert.equal(settle(ledger, p1.opened[0]!.id, "@alice", { tag: "Answered", value: text("done") }, 250), true);
+  const p2 = evaluate(code, ledger, 250);
+  assert.deepEqual(p2.opened.map(r => r.text), ["handle prod:2"]);
+  assert.equal(ledger.occurrences.length, 0);
+  assert.equal(ledger.occurrenceOffset, 13);
+
+  // Non-committed preview leaves occurrences untouched.
+  occur(ledger, ci, text("dev:12"), 300);
+  evaluate(code, ledger, 300, { commit: false });
+  assert.equal(ledger.occurrences.length, 1);
+  assert.equal(ledger.occurrenceOffset, 13);
+
+  // compactConsumedOccurrences respects Holds.members barrier.
+  const holdBarrierLedger = emptyLedger(0);
+  const k = '{"kind":"stream","name":"Events.events"}';
+  const holdsKey = '{"kind":"stream","name":"Holds.members"}';
+  holdBarrierLedger.occurrences.push(
+    { key: k, at: 1, value: text("a") },
+    { key: holdsKey, at: 2, value: text("h") },
+    { key: k, at: 3, value: text("b") },
+  );
+  assert.equal(compactConsumedOccurrences(holdBarrierLedger, new Map([[k, 3], [holdsKey, 3]])), 1);
+  assert.equal(holdBarrierLedger.occurrenceOffset, 1);
+  assert.equal(holdBarrierLedger.occurrences.length, 2);
 });
