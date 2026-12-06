@@ -149,7 +149,7 @@ test("if: a bool condition, one type for every branch, and () without else", () 
 let b = if true { 1 } else { "s" }
 let c = if true { 1 }
 let d = if judge("x") { () }
-let e = if judge("x")->wait { () }`), [
+let e = if judge("y")->wait { () }`), [
     ["type-mismatch", "expected bool for the condition of if, found int", 1, 12],
     ["type-mismatch", "expected int, like the first branch of this if, found string: every branch of an if returns one type", 2, 30],
     ["type-mismatch", "expected unit from a branch of an if without else, found int: such an if is () when its condition is false; add an else branch", 3, 19],

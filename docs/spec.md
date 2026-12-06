@@ -928,8 +928,9 @@ program and starting again would ask everyone the same things twice.
   or one after the other, are a program error. A program that asks the same
   thing more than once gives each request its own `~key` (an attempt number in
   a recursion, for example) or asks it in its own scope (each round of a
-  `forEach` is one). The checker refuses two such requests when both are
-  written with literals (`same-request`). A ledger started before this rule
+  `forEach` is one). The checker refuses two such requests in the same scope
+  when they share a `~key` or statically resolve to the same request
+  (`same-request`). A ledger started before this rule
   keeps numbering repeats so its program goes on, and each pass reports them.
 
 **What this costs.** A pass reads the whole history of its program, and the

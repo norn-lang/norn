@@ -92,3 +92,67 @@ let again = n => ask(@alice, \`OK \${n->show}?\`)->wait
 ignore(again(1))
 ignore(again(2))`);
 });
+
+test("same-request catches immutable let aliases, pure expressions in switch fallback, duplicate ~key, and duplicate judge", () => {
+  // Exact production stability pattern: two aliases for @auto(~repo=...) and shared `task ++ why` across switch scrutinee + fallback arm.
+  const stabilityBroken = `let task = "Run stability check"
+let anyone = @auto(~repo="LambdaLabsHQ/xmatrix")
+let fallback = @auto(~repo="LambdaLabsHQ/xmatrix")
+every(1d)->forEach(~key="stability", each => {
+  let why = switch each { | _ => "daily" }
+  switch run(anyone, task ++ why, ~by=8h)->wait {
+  | Answered(r) => Answered(r)
+  | _ => run(fallback, task ++ why, ~by=8h)->wait
+  }
+})`;
+  assert.match(message(stabilityBroken, "same-request"), /give each its own ~key/);
+
+  // Giving each request its own ~key satisfies the static check.
+  reports(`let task = "Run stability check"
+let anyone = @auto(~repo="LambdaLabsHQ/xmatrix")
+let fallback = @auto(~repo="LambdaLabsHQ/xmatrix")
+every(1d)->forEach(~key="stability", each => {
+  let why = switch each { | _ => "daily" }
+  switch run(anyone, task ++ why, ~key="primary", ~by=8h)->wait {
+  | Answered(r) => Answered(r)
+  | _ => run(fallback, task ++ why, ~key="fallback", ~by=8h)->wait
+  }
+})`);
+
+  // Duplicate ~key in the same scope is caught even when participant/text/verb differ.
+  assert.match(
+    message(`ignore(run(@alice, "First", ~key="step")->wait)\nignore(ask(@bob, "Second", ~key="step")->wait)`, "same-request"),
+    /uses the same ~key as the one at 1:8/,
+  );
+
+  // Duplicate ~key through let aliases is caught.
+  assert.match(
+    message(`let k1 = "same"\nlet k2 = "same"\nignore(run(@alice, "A", ~key=k1)->wait)\nignore(run(@bob, "B", ~key=k2)->wait)`, "same-request"),
+    /uses the same ~key as the one at 3:8/,
+  );
+
+  // Duplicate judge in the same scope is caught.
+  assert.match(
+    message(`ignore(judge("Ready?")->wait)\nignore(judge("Ready?")->wait)`, "same-request"),
+    /asks the same thing as the one at 1:8.*~key/,
+  );
+
+  // Participant attribute order does not mask identical participants.
+  assert.match(
+    message(`ignore(run(@auto(~repo="a", ~model="m"), "Check")->wait)\nignore(run(@auto(~model="m", ~repo="a"), "Check")->wait)`, "same-request"),
+    /give each its own ~key/,
+  );
+
+  // Mutually exclusive branches and separate scopes do not false-positive.
+  reports(`let urgent = true
+ignore(if urgent { run(@auto, "Check", ~by=1h)->wait } else { run(@auto, "Check", ~by=4h)->wait })
+let mode = 1
+ignore(switch mode {
+| 1 => ask(@alice, "Deploy?", ~by=1h)->wait
+| _ => ask(@alice, "Deploy?", ~by=4h)->wait
+})
+let a = () => run(@auto, "Isolated")->wait
+let b = () => run(@auto, "Isolated")->wait
+ignore(a)
+ignore(b)`);
+});
