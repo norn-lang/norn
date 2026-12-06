@@ -123,7 +123,7 @@ type trigger = Mail(Gmail.mailRef) | Issue(int)
 Gmail.receivedAt("hello@xmatrix.sh", ~subjectContains=["改进 xMatrix", "Help improve xMatrix"])
 ->map(m => Mail(m))
 ->or(GitHub.issueOpened("LambdaLabsHQ/xmatrix")->map(i => Issue(i.number)))
-->forEach(~key="feedback-pro", cause =>
+->forEach(cause =>
     run(@claude(~repo="LambdaLabsHQ/xmatrix"), "Handle feedback-pro", ~about=cause, ~by=8h)->wait)
 `;
   const checked = checkSource(progSrc, {

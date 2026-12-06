@@ -23,8 +23,8 @@ function compiled(src: string) {
   return compile(parsed.program, { std: stdProgram });
 }
 
-function checkedCode(src: string) {
-  const checked = checkSource(src, referenceOptions());
+function checkedCode(src: string, legacyKey = false) {
+  const checked = checkSource(src, { ...referenceOptions(), ...(legacyKey ? { legacyKey: true } : {}) });
   assert.deepEqual(checked.diagnostics.filter(d => d.severity === "error"), [], `expected clean check:\n${src}`);
   return compile(elaborate(checked.program!, checked.reports), { std: stdProgram });
 }
@@ -106,8 +106,8 @@ test("all 12 edit-matrix cases (A-M) and the well-typed helper variant of G lose
 // 2. Schedule edit floor, coincident dual timers, and `or` swap recovery
 // ---------------------------------------------------------------------------
 test("schedule edit after missed new-period tick creates no past rounds and never reruns sealed instants", () => {
-  const before = checkedCode('every(1d)->forEach(~key="health", _ => run(@auto, "Check")->wait)');
-  const after = checkedCode('every(12h)->forEach(~key="health", _ => run(@auto, "Check")->wait)');
+  const before = checkedCode('every(1d)->forEach(_ => run(@auto, "Check")->wait)');
+  const after = checkedCode('every(12h)->forEach(_ => run(@auto, "Check")->wait)');
   const ledger = emptyLedger(0);
   evaluate(before, ledger, 0);
   // Complete day 1 (24h).
@@ -124,8 +124,8 @@ test("schedule edit after missed new-period tick creates no past rounds and neve
 });
 
 test("coincident dual timers in one loop merge cleanly without key collision and survive or-operand swap", () => {
-  const v1 = checkedCode('every(1h)->or(every(2h))->forEach(~key="dual", _ => run(@auto, "Ping")->wait)');
-  const v2 = checkedCode('every(2h)->or(every(1h))->forEach(~key="dual", _ => run(@auto, "Ping")->wait)');
+  const v1 = checkedCode('every(1h)->or(every(2h))->forEach(_ => run(@auto, "Ping")->wait)');
+  const v2 = checkedCode('every(2h)->or(every(1h))->forEach(_ => run(@auto, "Ping")->wait)');
   const ledger = emptyLedger(0);
   evaluate(v1, ledger, 0);
 
@@ -155,7 +155,7 @@ test("filter and filterMap select and transform occurrences on wait, waitUntil, 
     ciFailed("acme/api")
     ->filter(msg => msg != "flaky")
     ->filterMap(msg => if msg == "ignore" { None } else { Some("real:" ++ msg) })
-    ->forEach(~key="ci", why => say(@alice, why))
+    ->forEach(why => say(@alice, why))
   `);
   const ledger = emptyLedger(0);
   evaluate(code, ledger, 0);
@@ -202,7 +202,7 @@ switch run(@codex, "Audit the design")->wait {
 | Answered(Unclear) => "unclear"
 | other => fail(other)
 }`);
-  const ledger = emptyLedger(0);
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(v1, ledger, 0);
   const [req] = Object.values(ledger.requests);
   assert.equal(settle(ledger, req.id, "@codex", { tag: "Answered", value: variant("Sound") }, 10), true);
@@ -225,7 +225,7 @@ switch run(@codex, "Audit the design")->wait {
   const vNarrowed = checkedCode(`type strict = {score: int}
 let r = run(@codex, "Audit the design")->wait?
 show(r.score)`);
-  const ledger = emptyLedger(0);
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(v1, ledger, 0);
   const [req] = Object.values(ledger.requests);
   assert.equal(settle(ledger, req.id, "@codex", { tag: "Answered", value: variant("Sound") }, 10), true);
@@ -238,12 +238,12 @@ show(r.score)`);
 });
 
 // ---------------------------------------------------------------------------
-// 5. Explicit `recordMove` and duplicate / missing loop `~key` checks
+// 5. Legacy v2: explicit `recordMove` and duplicate / missing loop `~key` checks
 // ---------------------------------------------------------------------------
-test("explicit recordMove preserves a renamed loop's cursor, sealed rounds, and open request ID", () => {
-  const v1 = checkedCode('every(1d)->forEach(~key="daily", _ => run(@auto, "Check")->wait)');
-  const v2 = checkedCode('every(1d)->forEach(~key="health-check", _ => run(@auto, "Check")->wait)');
-  const ledger = emptyLedger(0);
+test("explicit recordMove preserves a renamed loop's cursor, sealed rounds, and open request ID (legacy v2)", () => {
+  const v1 = checkedCode('every(1d)->forEach(~key="daily", _ => run(@auto, "Check")->wait)', true);
+  const v2 = checkedCode('every(1d)->forEach(~key="health-check", _ => run(@auto, "Check")->wait)', true);
+  const ledger = emptyLedger(0, { identityScheme: 2 });
   evaluate(v1, ledger, 0);
   // Open round 1 at DAY (still waiting for answer).
   const opened = evaluate(v1, ledger, DAY).opened;
@@ -261,12 +261,11 @@ test("explicit recordMove preserves a renamed loop's cursor, sealed rounds, and 
   assert.equal(ledger.requests[originalId]!.detached, false);
 });
 
-test("two unnamed loops or duplicate explicit keys in the same scope fail with a clear error", () => {
+test("two unnamed loops or duplicate explicit keys in the same scope fail with a clear error (legacy v2)", () => {
   const twoUnnamed = compiled('let a = every(1d)->forEach(_ => ())\nevery(2d)->forEach(_ => ())');
-  // Triggered when a second loop is entered in the same scope (e.g., after a sequential loop or checked directly).
-  const dupKey = checkedCode('let go = () => every(1d)->forEach(~key="dup", _ => ())\nignore(go())');
-  assert.equal(evaluate(dupKey, emptyLedger(0), 0).status, "waiting");
-  assert.equal(evaluate(twoUnnamed, emptyLedger(0), 0).status, "waiting");
+  const dupKey = checkedCode('let go = () => every(1d)->forEach(~key="dup", _ => ())\nignore(go())', true);
+  assert.equal(evaluate(dupKey, emptyLedger(0, { identityScheme: 2 }), 0).status, "waiting");
+  assert.equal(evaluate(twoUnnamed, emptyLedger(0, { identityScheme: 2 }), 0).status, "waiting");
 });
 
 // ---------------------------------------------------------------------------

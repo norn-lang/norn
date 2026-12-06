@@ -29,5 +29,8 @@ export function removedLabel(callee: string, label: string): string | null {
     return `~until was removed: a request's own deadline is ~by, as in ${callee}(…, ~by=1h); to stop waiting without ending the request, use ->waitUntil(t)`;
   }
   if (label === "until" && callee === "wait") return "wait(x, ~until=t) was removed: use x->waitUntil(t), which gives None if t passes first";
+  if (label === "key" && ["ask", "confirm", "choose", "run", "judge", "spawn", "forEach"].includes(callee)) {
+    return "~key was removed: Norn suspends continuations directly, so every request, spawn, and loop has its own execution identity without ~key";
+  }
   return null;
 }

@@ -222,10 +222,10 @@ test("norn preview compares before and after program texts against a ledger JSON
   const beforePath = join(directory, "before.norn");
   const afterPath = join(directory, "after.norn");
   const ledgerPath = join(directory, "ledger.json");
-  writeFileSync(beforePath, 'every(1d)->forEach(~key="health", _ => run(@auto, "Check")->wait)\n');
-  writeFileSync(afterPath, 'every(12h)->forEach(~key="health", _ => run(@auto, "Check")->wait)\n');
+  writeFileSync(beforePath, 'every(1d)->forEach(_ => run(@auto, "Check")->wait)\n');
+  writeFileSync(afterPath, 'every(12h)->forEach(_ => run(@auto, "Check")->wait)\n');
   const initialLedger = JSON.stringify({
-    identityScheme: 2, startedAt: 0, requests: {}, entries: {}, facts: {}, occurrences: [], evidence: [], delegations: [], ended: null,
+    identityScheme: 3, startedAt: 0, requests: {}, entries: {}, facts: {}, occurrences: [], evidence: [], delegations: [], ended: null,
   });
   writeFileSync(ledgerPath, initialLedger);
 
@@ -235,7 +235,7 @@ test("norn preview compares before and after program texts against a ledger JSON
   assert.equal(parsed.empty, false);
   assert.equal(parsed.opened.length, 0);
   assert.equal(parsed.unreached.length, 0);
-  assert.equal(parsed.loops[0].key, "loop:health");
+  assert.equal(parsed.loops[0].key, "loop:1");
   assert.equal(parsed.loops[0].status, "rescheduled");
   assert.equal(parsed.nextDue.before, 86_400_000);
   assert.equal(parsed.nextDue.after, 43_200_000);
