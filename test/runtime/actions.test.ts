@@ -17,6 +17,10 @@ const MANIFESTS: ConnectorManifest[] = [{
     name: "post",
     input: [{ name: "account", type: "string" }, { name: "text", type: "string" }, { name: "video", type: "string", required: false }],
     output: [{ name: "id", type: "string" }, { name: "url", type: "string" }],
+  }, {
+    name: "get", effect: "read",
+    input: [{ name: "account", type: "string" }, { name: "text", type: "string" }],
+    output: [{ name: "id", type: "string" }, { name: "url", type: "string" }],
   }],
 }];
 
@@ -32,10 +36,10 @@ pub let prepare = (account: string, text: string) => Actions.prepare(postAction,
 pub let publish = ready => Actions.perform(ready)
 `;
 
-function build(source: string, manifests = MANIFESTS) {
+function build(source: string) {
   const x = readLibrary(LIBRARY, "x.norn", host, { name: "X", manifests: MANIFESTS });
   assert.equal(x.ok, true, JSON.stringify(x.diagnostics));
-  const checked = checkSource(source, { host, std: null, libraries: { X: x }, manifests });
+  const checked = checkSource(source, { host, std: null, libraries: { X: x }, manifests: MANIFESTS });
   assert.equal(checked.ok, true, JSON.stringify(checked.diagnostics));
   // A library is read against the manifest as a program is.
   const misnamed = readLibrary(LIBRARY.replace(`"post")`, `"pots")`), "x.norn", host, { name: "X", manifests: MANIFESTS });
@@ -273,7 +277,7 @@ switch collect() {
 | Refused(why) => "refused: " ++ why
 | Revoked => "revoked"
 | other => fail(other)
-}`, [{ ...MANIFESTS[0], actions: [...MANIFESTS[0].actions, { ...MANIFESTS[0].actions[0], name: "get", effect: "read" }] }]);
+}`);
   const scenarios = [
     [undefined, "1:1;1:2;https://x.com/i/status/2"],
     [{ tag: "Broke", reason: "bad upstream" }, "broke: bad upstream"],
