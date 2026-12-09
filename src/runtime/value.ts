@@ -1,3 +1,6 @@
+export type Environments = Record<string, { parent: string | null; bindings: Record<string, Value> }>;
+export type Closure = { type: "closure"; node: string; environment: string; captured?: Environments };
+
 /** All language values have a lossless JSON representation. */
 export type Value =
   | { type: "unit" }
@@ -8,7 +11,7 @@ export type Value =
   | { type: "variant"; name: string; args: Value[] }
   | { type: "list" | "tuple"; values: Value[] }
   | { type: "record"; fields: Record<string, Value> }
-  | { type: "closure"; node: string; environment: string }
+  | Closure
   | { type: "builtin"; name: string }
   | { type: "request"; id: string; transforms?: { kind: "validate" | "map"; fn: Value }[] }
   | { type: "source"; kind: "fact" | "stream"; name: string; args: Value[]; labels: Record<string, Value> }
