@@ -1,0 +1,182 @@
+// Norn core stream `forEach` burst strategies, graceful draining, and occurrence
+// compaction invariants (Step 3).
+//
+// Single source of truth:
+// - Checked by `norn check core/stream.norn`
+// - Formally proved via Z3 by `norn prove core/stream.norn`
+// - Compiled to `src/runtime/generated/stream_core.ts` and wired into `src/runtime/ledger.ts`
+
+pub type burstStrategy =
+  | StratQueue
+  | StratLatest
+  | StratRestart
+  | StratTogether
+
+pub type burstAction =
+  | BurstIdle
+  | BurstWaitBusy
+  | BurstDispatch(int)
+  | BurstCancelAndDispatch(int)
+
+pub type drainDecision =
+  | DrainFinishNow
+  | DrainWaitInFlight
+  | ContinueRunning
+
+// Graceful shutdown (`draining`) gate: once a page program block is removed while
+// requests are in flight, it NEVER starts new rounds, retries, or fallback branches;
+// it finishes immediately once no in-flight requests remain.
+pub let evaluateDrain = (isDraining: bool, inFlightCount: int): drainDecision =>
+  if !isDraining {
+    ContinueRunning
+  } else if inFlightCount <= 0 {
+    DrainFinishNow
+  } else {
+    DrainWaitInFlight
+  }
+
+pub let drainAllowsNewWork = (isDraining: bool): bool => !isDraining
+
+// Selects the next occurrence index to dispatch from pending range `[pendingStart, pendingEnd)`
+// under the configured `~each` burst strategy.
+pub let nextBurstAction = (
+  strategy: burstStrategy,
+  pendingStart: int,
+  pendingEnd: int,
+  hasActiveRound: bool,
+  isDraining: bool,
+): burstAction =>
+  if isDraining || pendingEnd <= pendingStart {
+    BurstIdle
+  } else {
+    switch strategy {
+    | StratQueue =>
+      if hasActiveRound { BurstWaitBusy } else { BurstDispatch(pendingStart) }
+    | StratLatest =>
+      if hasActiveRound { BurstWaitBusy } else { BurstDispatch(pendingEnd - 1) }
+    | StratRestart =>
+      if hasActiveRound {
+        BurstCancelAndDispatch(pendingEnd - 1)
+      } else {
+        BurstDispatch(pendingEnd - 1)
+      }
+    | StratTogether => BurstDispatch(pendingStart)
+    }
+  }
+
+// Occurrence compaction predicate: an occurrence may be compacted ONLY when
+// strictly below the minimum active stream cursor, not a `Holds.members` fact
+// stream entry, and not a pending un-acked outside event.
+pub let canCompactOccurrence = (
+  occIndex: int,
+  minActiveCursor: int,
+  isHoldsMember: bool,
+  isOutsideEvent: bool,
+): bool =>
+  occIndex < minActiveCursor && !isHoldsMember && !isOutsideEvent
+
+// ---------------------------------------------------------------------------
+// Formal properties verified universally by `norn prove` (SMT-LIB2 / Z3)
+
+// 1. Draining NEVER allows new work and NEVER dispatches a new burst round.
+pub let prop_draining_never_dispatches_work = (
+  strategy: burstStrategy,
+  pendingStart: int,
+  pendingEnd: int,
+  hasActiveRound: bool,
+): bool =>
+  !drainAllowsNewWork(true) &&
+  nextBurstAction(strategy, pendingStart, pendingEnd, hasActiveRound, true) == BurstIdle
+
+// 2. Draining finishes immediately iff no in-flight requests remain.
+pub let prop_draining_finishes_iff_no_inflight = (inFlightCount: int): bool =>
+  if inFlightCount <= 0 {
+    evaluateDrain(true, inFlightCount) == DrainFinishNow
+  } else {
+    evaluateDrain(true, inFlightCount) == DrainWaitInFlight
+  }
+
+// 3. Queue strategy dispatches strict FIFO (`pendingStart`) when idle and non-empty.
+pub let prop_queue_strict_fifo_when_idle = (
+  pendingStart: int,
+  pendingEnd: int,
+): bool =>
+  if pendingEnd <= pendingStart {
+    nextBurstAction(StratQueue, pendingStart, pendingEnd, false, false) == BurstIdle
+  } else {
+    nextBurstAction(StratQueue, pendingStart, pendingEnd, false, false) == BurstDispatch(pendingStart)
+  }
+
+// 4. Queue and Latest both wait while an active round is still running.
+pub let prop_queue_and_latest_wait_when_busy = (
+  pendingStart: int,
+  pendingEnd: int,
+): bool =>
+  if pendingEnd <= pendingStart {
+    true
+  } else {
+    nextBurstAction(StratQueue, pendingStart, pendingEnd, true, false) == BurstWaitBusy &&
+    nextBurstAction(StratLatest, pendingStart, pendingEnd, true, false) == BurstWaitBusy
+  }
+
+// 5. Latest strategy coalesces to the newest pending occurrence (`pendingEnd - 1`) when idle.
+pub let prop_latest_picks_newest = (pendingStart: int, pendingEnd: int): bool =>
+  if pendingEnd <= pendingStart {
+    true
+  } else {
+    nextBurstAction(StratLatest, pendingStart, pendingEnd, false, false) == BurstDispatch(pendingEnd - 1)
+  }
+
+// 6. Restart strategy cancels the active round before dispatching the newest arrival.
+pub let prop_restart_cancels_active_on_arrival = (
+  pendingStart: int,
+  pendingEnd: int,
+): bool =>
+  if pendingEnd <= pendingStart {
+    true
+  } else {
+    nextBurstAction(StratRestart, pendingStart, pendingEnd, true, false) ==
+    BurstCancelAndDispatch(pendingEnd - 1)
+  }
+
+// 7. Together strategy never blocks on an active round when pending arrivals exist.
+pub let prop_together_never_blocks_when_pending = (
+  pendingStart: int,
+  pendingEnd: int,
+  hasActiveRound: bool,
+): bool =>
+  if pendingEnd <= pendingStart {
+    true
+  } else {
+    nextBurstAction(StratTogether, pendingStart, pendingEnd, hasActiveRound, false) ==
+    BurstDispatch(pendingStart)
+  }
+
+// 8. Compaction NEVER drops any occurrence at or above the minimum active cursor.
+pub let prop_compaction_never_drops_unconsumed = (
+  occIndex: int,
+  minActiveCursor: int,
+  isHoldsMember: bool,
+  isOutsideEvent: bool,
+): bool =>
+  if occIndex < minActiveCursor {
+    true
+  } else {
+    !canCompactOccurrence(occIndex, minActiveCursor, isHoldsMember, isOutsideEvent)
+  }
+
+// 9. Compaction NEVER deletes `Holds.members` stream occurrences.
+pub let prop_compaction_preserves_holds_members = (
+  occIndex: int,
+  minActiveCursor: int,
+  isOutsideEvent: bool,
+): bool =>
+  !canCompactOccurrence(occIndex, minActiveCursor, true, isOutsideEvent)
+
+// 10. Compaction NEVER deletes legacy/tracked outside-event occurrences.
+pub let prop_compaction_preserves_outside_events = (
+  occIndex: int,
+  minActiveCursor: int,
+  isHoldsMember: bool,
+): bool =>
+  !canCompactOccurrence(occIndex, minActiveCursor, isHoldsMember, true)

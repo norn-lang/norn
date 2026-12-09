@@ -36,10 +36,10 @@ Commands:
   fix [--dry-run] [--migrate] [--host <file>] [--ledger <ledger.json>] <file>
                             Apply high-confidence mechanical fixes (and with --ledger,
                             verify empty ledger preview diff before modifying)
-  prove [--json] [--emit-smt] [--solver <bin>] [--timeout <sec>] [--prop <name>] <file>
-                            Formally verify \`prop_*\` theorems in a pure .norn file via
-                            SMT-LIB2 / Z3 (reports proved, refuted with counterexample,
-                            or unknown)
+  prove [--json] [--emit-smt] [--solver <bin>] [--timeout <sec>] [--prop <name>] <path>...
+                            Formally verify \`prop_*\` theorems in pure .norn files or
+                            directories via SMT-LIB2 / Z3 (reports proved, refuted with
+                            counterexample, or unknown)
   compile [--target js|ts] [--omit-props] [--out <file>] <file>
                             Compile a pure .norn module to standalone ESM JS or strict TS
   help                      Show this help
@@ -458,53 +458,107 @@ async function proveCommand(args: string[]): Promise<number> {
       files.push(arg);
     }
   }
-  if (files.length !== 1) throw new UsageError("prove takes exactly one file");
-  const file = files[0]!;
-  const source = await read(file);
-  const label = displayName(file);
+  if (files.length === 0) throw new UsageError("prove takes at least one file or directory");
+
+  const resolvedFiles: string[] = [];
+  for (const input of files) {
+    if (input === "-") {
+      resolvedFiles.push(input);
+      continue;
+    }
+    const info = statSync(input, { throwIfNoEntry: false });
+    if (!info) throw new UsageError(`cannot read '${input}': no such file or directory`);
+    if (info.isDirectory()) {
+      const entries = readdirSync(input)
+        .filter((name) => name.endsWith(".norn"))
+        .sort()
+        .map((name) => join(input, name));
+      resolvedFiles.push(...entries);
+    } else {
+      resolvedFiles.push(input);
+    }
+  }
+  if (resolvedFiles.length === 0) throw new UsageError("no .norn files found to prove");
 
   if (emitSmt) {
-    const smt = compileToSmt(source, { ...(only.length > 0 ? { only } : {}) });
-    if (!smt.ok) {
-      if (smt.diagnostics.length > 0) report(smt.diagnostics, source, label);
-      if (smt.error) process.stderr.write(`norn: ${smt.error}\n`);
-      return 1;
+    for (const file of resolvedFiles) {
+      const source = await read(file);
+      const label = displayName(file);
+      const smt = compileToSmt(source, { ...(only.length > 0 ? { only } : {}) });
+      if (!smt.ok) {
+        if (smt.diagnostics.length > 0) report(smt.diagnostics, source, label);
+        if (smt.error) process.stderr.write(`norn: ${smt.error}\n`);
+        return 1;
+      }
+      const output = smt.properties.length > 0
+        ? smt.properties.map((p) => p.smt).join("\n")
+        : `${smt.preamble}\n`;
+      process.stdout.write(output);
     }
-    const output = smt.properties.length > 0
-      ? smt.properties.map((p) => p.smt).join("\n")
-      : `${smt.preamble}\n`;
-    process.stdout.write(output);
     return 0;
   }
 
-  const result = proveSource(source, {
-    ...(solver !== undefined ? { solver } : {}),
-    ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
-    ...(only.length > 0 ? { only } : {}),
-  });
-  if (!result.ok) {
-    if (result.diagnostics.length > 0) report(result.diagnostics, source, label);
-    if (result.error) process.stderr.write(`norn: ${result.error}\n`);
-    return 1;
-  }
-  if (json) {
-    process.stdout.write(`${JSON.stringify({ file: label, ...result }, null, 2)}\n`);
-    return result.allProved ? 0 : 1;
-  }
-  if (result.results.length === 0) {
-    process.stderr.write(`${label}: no \`prop_*\` theorems found\n`);
-    return 1;
-  }
-  for (const r of result.results) {
-    const tag = r.verdict.toUpperCase().padEnd(7);
-    process.stdout.write(`${tag} ${r.name} (${r.durationMs}ms)\n`);
-    if (r.verdict === "refuted" && r.counterexample) {
-      process.stdout.write(`  counterexample:\n${r.counterexample.split("\n").map((l) => `    ${l}`).join("\n")}\n`);
-    } else if (r.verdict === "unknown" && r.detail) {
-      process.stderr.write(`  detail: ${r.detail}\n`);
+  let totalProved = 0;
+  let totalRefuted = 0;
+  let totalUnknown = 0;
+  let anyFailure = false;
+  const jsonRuns: { file: string; allProved: boolean; solver: string; results: unknown[] }[] = [];
+
+  for (const file of resolvedFiles) {
+    const source = await read(file);
+    const label = displayName(file);
+    const result = proveSource(source, {
+      ...(solver !== undefined ? { solver } : {}),
+      ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+      ...(only.length > 0 ? { only } : {}),
+    });
+    if (!result.ok) {
+      if (result.diagnostics.length > 0) report(result.diagnostics, source, label);
+      if (result.error) process.stderr.write(`norn: ${result.error}\n`);
+      return 1;
+    }
+    jsonRuns.push({ file: label, ...result });
+    if (result.results.length === 0) {
+      if (!json) process.stderr.write(`${label}: no \`prop_*\` theorems found\n`);
+      anyFailure = true;
+      continue;
+    }
+    if (!result.allProved) anyFailure = true;
+    for (const r of result.results) {
+      if (r.verdict === "proved") totalProved++;
+      else if (r.verdict === "refuted") totalRefuted++;
+      else totalUnknown++;
+      if (!json) {
+        const tag = r.verdict.toUpperCase().padEnd(7);
+        const prefix = resolvedFiles.length > 1 ? `${label}: ` : "";
+        process.stdout.write(`${tag} ${prefix}${r.name} (${r.durationMs}ms)\n`);
+        if (r.verdict === "refuted" && r.counterexample) {
+          process.stdout.write(`  counterexample:\n${r.counterexample.split("\n").map((l) => `    ${l}`).join("\n")}\n`);
+        } else if (r.verdict === "unknown" && r.detail) {
+          process.stderr.write(`  detail: ${r.detail}\n`);
+        }
+      }
     }
   }
-  return result.allProved ? 0 : 1;
+
+  const total = totalProved + totalRefuted + totalUnknown;
+  if (json) {
+    const payload = jsonRuns.length === 1
+      ? jsonRuns[0]!
+      : {
+        allProved: !anyFailure && total > 0,
+        summary: { files: resolvedFiles.length, total, proved: totalProved, refuted: totalRefuted, unknown: totalUnknown },
+        files: jsonRuns,
+      };
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    return !anyFailure && total > 0 ? 0 : 1;
+  }
+  if (resolvedFiles.length > 1) {
+    process.stdout.write(
+      `\nVerified ${totalProved}/${total} theorems across ${resolvedFiles.length} files (${totalRefuted} refuted, ${totalUnknown} unknown)\n`,
+    );
+  }
+  return !anyFailure && total > 0 ? 0 : 1;
 }
 
 async function compileCommand(args: string[]): Promise<number> {

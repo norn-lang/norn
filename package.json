@@ -17,6 +17,7 @@
   },
   "scripts": {
     "norn": "node src/cli.ts",
+    "prove": "node src/cli.ts prove core",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit && tsc --noEmit -p playground",
     "playground:build": "node playground/build.ts",

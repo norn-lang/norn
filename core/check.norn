@@ -1,0 +1,207 @@
+// Norn core static-checker soundness rules: linear request/reply discipline,
+// `pub opaque type` anti-leakage sealing, SemVer interface diff classification,
+// and non-shadowing `open` resolution (Step 3).
+//
+// Single source of truth:
+// - Checked by `norn check core/check.norn`
+// - Formally proved via Z3 by `norn prove core/check.norn`
+// - Compiled to `src/runtime/generated/check_core.ts`
+
+pub type linearValueKind =
+  | LinearRequest
+  | LinearReply
+
+pub type linearUse =
+  | UseWaited
+  | UseHandedOver
+  | UseCancelled
+  | UseSwitched
+  | UsePropagated
+  | UseReturned
+  | UseFailed
+  | UseIgnored
+  | UseDropped
+
+pub type opaqueOperation =
+  | OpForm
+  | OpJsonDecode
+  | OpAutoEq
+  | OpUnsealedAbout
+  | OpShowPlaceholder
+
+pub type interfaceChange =
+  | ChangeRemovedExport
+  | ChangeRenamedExport
+  | ChangeIncompatibleSignature
+  | ChangeAddedNeeds
+  | ChangeRemovedRecordField
+  | ChangeRemovedVariantCtor
+  | ChangeAddedExport
+  | ChangeAddedOptionalParam
+  | ChangePrivateOrDocOnly
+
+pub type semverImpact =
+  | ImpactMajor
+  | ImpactMinor
+  | ImpactNone
+
+pub type openResolution =
+  | ResolvedLocal
+  | ResolvedUniqueOpen
+  | OpenAmbiguousCollision
+  | OpenUnbound
+
+// Linear resource check (docs/types.md):
+// - A request MUST be waited, handedOver, cancelled, or returned; it can NEVER be dropped or ignored.
+// - A reply MUST be switched, propagated, returned, failed, or explicitly ignored; it can NEVER be dropped.
+pub let linearUseValid = (kind: linearValueKind, action: linearUse): bool =>
+  switch kind {
+  | LinearRequest =>
+    switch action {
+    | UseWaited => true
+    | UseHandedOver => true
+    | UseCancelled => true
+    | UseReturned => true
+    | _ => false
+    }
+  | LinearReply =>
+    switch action {
+    | UseSwitched => true
+    | UsePropagated => true
+    | UseReturned => true
+    | UseFailed => true
+    | UseIgnored => true
+    | _ => false
+    }
+  }
+
+// Anti-leakage sealing gate for `pub opaque type`:
+// Inside the defining library, all operations are permitted.
+// Outside the defining library, `form`, `JSON.decode`, auto `==`, and unsealed `~about`
+// are strictly refused; `show` emits only the opaque `<Lib.type>` placeholder.
+pub let opaqueOperationAllowed = (
+  isOpaque: bool,
+  sameLibrary: bool,
+  op: opaqueOperation,
+): bool =>
+  if !isOpaque || sameLibrary {
+    true
+  } else {
+    switch op {
+    | OpShowPlaceholder => true
+    | _ => false
+    }
+  }
+
+// Elm-style SemVer interface diff classification for Space libraries.
+pub let classifyInterfaceChange = (change: interfaceChange): semverImpact =>
+  switch change {
+  | ChangeRemovedExport => ImpactMajor
+  | ChangeRenamedExport => ImpactMajor
+  | ChangeIncompatibleSignature => ImpactMajor
+  | ChangeAddedNeeds => ImpactMajor
+  | ChangeRemovedRecordField => ImpactMajor
+  | ChangeRemovedVariantCtor => ImpactMajor
+  | ChangeAddedExport => ImpactMinor
+  | ChangeAddedOptionalParam => ImpactMinor
+  | ChangePrivateOrDocOnly => ImpactNone
+  }
+
+// Non-shadowing `open` resolution:
+// Local definitions always win (never shadowed by `open`).
+// If two or more opened libraries export the same name, report collision (never last-wins).
+pub let resolveOpenedName = (definedLocally: bool, openMatchCount: int): openResolution =>
+  if definedLocally {
+    ResolvedLocal
+  } else if openMatchCount == 1 {
+    ResolvedUniqueOpen
+  } else if openMatchCount > 1 {
+    OpenAmbiguousCollision
+  } else {
+    OpenUnbound
+  }
+
+// ---------------------------------------------------------------------------
+// Formal properties verified universally by `norn prove` (SMT-LIB2 / Z3)
+
+// 1. A request can NEVER be dropped or ignored.
+pub let prop_request_cannot_be_dropped_or_ignored = (): bool =>
+  !linearUseValid(LinearRequest, UseDropped) &&
+  !linearUseValid(LinearRequest, UseIgnored)
+
+// 2. All four valid request dispositions (wait, handOver, cancel, return) are accepted.
+pub let prop_request_valid_handlers_accepted = (): bool =>
+  linearUseValid(LinearRequest, UseWaited) &&
+  linearUseValid(LinearRequest, UseHandedOver) &&
+  linearUseValid(LinearRequest, UseCancelled) &&
+  linearUseValid(LinearRequest, UseReturned)
+
+// 3. A reply can NEVER be silently dropped.
+pub let prop_reply_cannot_be_dropped = (): bool =>
+  !linearUseValid(LinearReply, UseDropped)
+
+// 4. A reply may be explicitly ignored, switched, propagated, returned, or failed.
+pub let prop_reply_valid_handlers_accepted = (): bool =>
+  linearUseValid(LinearReply, UseIgnored) &&
+  linearUseValid(LinearReply, UseSwitched) &&
+  linearUseValid(LinearReply, UsePropagated) &&
+  linearUseValid(LinearReply, UseReturned) &&
+  linearUseValid(LinearReply, UseFailed)
+
+// 5. Sealed external opaque types ALWAYS block form, JSON.decode, auto ==, and unsealed ~about.
+pub let prop_opaque_sealed_outside_library = (op: opaqueOperation): bool =>
+  if op == OpShowPlaceholder {
+    opaqueOperationAllowed(true, false, op)
+  } else {
+    !opaqueOperationAllowed(true, false, op)
+  }
+
+// 6. Inside its defining library (or for non-opaque types), all operations are allowed.
+pub let prop_opaque_usable_inside_defining_library = (
+  isOpaque: bool,
+  op: opaqueOperation,
+): bool =>
+  opaqueOperationAllowed(isOpaque, true, op) &&
+  opaqueOperationAllowed(false, false, op)
+
+// 7. Every breaking public interface change is classified as MAJOR.
+pub let prop_breaking_changes_always_major = (change: interfaceChange): bool =>
+  switch change {
+  | ChangeRemovedExport => classifyInterfaceChange(change) == ImpactMajor
+  | ChangeRenamedExport => classifyInterfaceChange(change) == ImpactMajor
+  | ChangeIncompatibleSignature => classifyInterfaceChange(change) == ImpactMajor
+  | ChangeAddedNeeds => classifyInterfaceChange(change) == ImpactMajor
+  | ChangeRemovedRecordField => classifyInterfaceChange(change) == ImpactMajor
+  | ChangeRemovedVariantCtor => classifyInterfaceChange(change) == ImpactMajor
+  | _ => true
+  }
+
+// 8. Purely additive public changes are MINOR, and private/doc-only edits have no impact.
+pub let prop_additive_and_private_changes = (): bool =>
+  classifyInterfaceChange(ChangeAddedExport) == ImpactMinor &&
+  classifyInterfaceChange(ChangeAddedOptionalParam) == ImpactMinor &&
+  classifyInterfaceChange(ChangePrivateOrDocOnly) == ImpactNone
+
+// 9. Two or more opened libraries exporting the same name ALWAYS trigger a collision error.
+pub let prop_open_collision_never_silently_shadows = (openMatchCount: int): bool =>
+  if openMatchCount <= 1 {
+    true
+  } else {
+    resolveOpenedName(false, openMatchCount) == OpenAmbiguousCollision
+  }
+
+// 10. A local definition is NEVER shadowed by any number of opened modules.
+pub let prop_local_binding_never_shadowed_by_open = (openMatchCount: int): bool =>
+  resolveOpenedName(true, openMatchCount) == ResolvedLocal
+
+// 11. Exactly one opened module match resolves uniquely when not defined locally.
+pub let prop_unique_open_resolves_cleanly = (): bool =>
+  resolveOpenedName(false, 1) == ResolvedUniqueOpen
+
+// 12. Zero matches (not local, not in any opened module) is always Unbound.
+pub let prop_missing_name_unbound = (openMatchCount: int): bool =>
+  if openMatchCount > 0 {
+    true
+  } else {
+    resolveOpenedName(false, openMatchCount) == OpenUnbound
+  }

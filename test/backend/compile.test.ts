@@ -15,6 +15,9 @@ test("all core/*.norn modules pass Norn type checking and generated *_core.ts fi
     { src: "core/ledger.norn", generated: "src/runtime/generated/ledger_core.ts" },
     { src: "core/env.norn", generated: "src/runtime/generated/env_core.ts" },
     { src: "core/fiber.norn", generated: "src/runtime/generated/fiber_core.ts" },
+    { src: "core/decode.norn", generated: "src/runtime/generated/decode_core.ts" },
+    { src: "core/stream.norn", generated: "src/runtime/generated/stream_core.ts" },
+    { src: "core/check.norn", generated: "src/runtime/generated/check_core.ts" },
     { src: "core/policies.norn", generated: null },
   ];
   for (const mod of modules) {
