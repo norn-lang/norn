@@ -13,6 +13,7 @@ import { checkSource, elaborate, hostSources, readInterface, type CheckDiagnosti
 import { referenceHostPath, standardLibrary } from "./frontend/check/node.ts";
 import { compile } from "./runtime/code.ts";
 import { previewEdit, type Ledger } from "./runtime/ledger.ts";
+import { compileToJs, compileToSmt, proveSource, type JsTarget } from "./backend/index.ts";
 
 const usage = `Usage: norn <command> [options]
 
@@ -35,6 +36,12 @@ Commands:
   fix [--dry-run] [--migrate] [--host <file>] [--ledger <ledger.json>] <file>
                             Apply high-confidence mechanical fixes (and with --ledger,
                             verify empty ledger preview diff before modifying)
+  prove [--json] [--emit-smt] [--solver <bin>] [--timeout <sec>] [--prop <name>] <file>
+                            Formally verify \`prop_*\` theorems in a pure .norn file via
+                            SMT-LIB2 / Z3 (reports proved, refuted with counterexample,
+                            or unknown)
+  compile [--target js|ts] [--omit-props] [--out <file>] <file>
+                            Compile a pure .norn module to standalone ESM JS or strict TS
   help                      Show this help
 
 Exit status: 0 without errors (warnings allowed), 1 if a file has errors,
@@ -63,6 +70,10 @@ async function main(argv: string[]): Promise<number> {
         return await fmtCommand(args);
       case "fix":
         return await fixCommand(args);
+      case "prove":
+        return await proveCommand(args);
+      case "compile":
+        return await compileCommand(args);
       default:
         throw new UsageError(`unknown command '${command}'\n\n${usage}`);
     }
@@ -414,6 +425,123 @@ async function fixCommand(args: string[]): Promise<number> {
     process.stdout.write(result.source);
   } else if (result.changed) {
     writeFileSync(file, result.source, "utf8");
+  }
+  return 0;
+}
+
+async function proveCommand(args: string[]): Promise<number> {
+  let json = false;
+  let emitSmt = false;
+  let solver: string | undefined;
+  let timeoutSeconds: number | undefined;
+  const only: string[] = [];
+  const files: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--json") json = true;
+    else if (arg === "--emit-smt") emitSmt = true;
+    else if (arg === "--solver" || arg.startsWith("--solver=")) {
+      solver = arg === "--solver" ? args[++i] : arg.slice("--solver=".length);
+      if (!solver) throw new UsageError("--solver requires a binary path");
+    } else if (arg === "--timeout" || arg.startsWith("--timeout=")) {
+      const raw = arg === "--timeout" ? args[++i] : arg.slice("--timeout=".length);
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed <= 0) throw new UsageError("--timeout requires a positive number of seconds");
+      timeoutSeconds = parsed;
+    } else if (arg === "--prop" || arg.startsWith("--prop=")) {
+      const name = arg === "--prop" ? args[++i] : arg.slice("--prop=".length);
+      if (!name) throw new UsageError("--prop requires a property name");
+      only.push(name);
+    } else if (arg.startsWith("-") && arg !== "-") {
+      throw new UsageError(`unknown option '${arg}' for prove`);
+    } else {
+      files.push(arg);
+    }
+  }
+  if (files.length !== 1) throw new UsageError("prove takes exactly one file");
+  const file = files[0]!;
+  const source = await read(file);
+  const label = displayName(file);
+
+  if (emitSmt) {
+    const smt = compileToSmt(source, { ...(only.length > 0 ? { only } : {}) });
+    if (!smt.ok) {
+      if (smt.diagnostics.length > 0) report(smt.diagnostics, source, label);
+      if (smt.error) process.stderr.write(`norn: ${smt.error}\n`);
+      return 1;
+    }
+    const output = smt.properties.length > 0
+      ? smt.properties.map((p) => p.smt).join("\n")
+      : `${smt.preamble}\n`;
+    process.stdout.write(output);
+    return 0;
+  }
+
+  const result = proveSource(source, {
+    ...(solver !== undefined ? { solver } : {}),
+    ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+    ...(only.length > 0 ? { only } : {}),
+  });
+  if (!result.ok) {
+    if (result.diagnostics.length > 0) report(result.diagnostics, source, label);
+    if (result.error) process.stderr.write(`norn: ${result.error}\n`);
+    return 1;
+  }
+  if (json) {
+    process.stdout.write(`${JSON.stringify({ file: label, ...result }, null, 2)}\n`);
+    return result.allProved ? 0 : 1;
+  }
+  if (result.results.length === 0) {
+    process.stderr.write(`${label}: no \`prop_*\` theorems found\n`);
+    return 1;
+  }
+  for (const r of result.results) {
+    const tag = r.verdict.toUpperCase().padEnd(7);
+    process.stdout.write(`${tag} ${r.name} (${r.durationMs}ms)\n`);
+    if (r.verdict === "refuted" && r.counterexample) {
+      process.stdout.write(`  counterexample:\n${r.counterexample.split("\n").map((l) => `    ${l}`).join("\n")}\n`);
+    } else if (r.verdict === "unknown" && r.detail) {
+      process.stderr.write(`  detail: ${r.detail}\n`);
+    }
+  }
+  return result.allProved ? 0 : 1;
+}
+
+async function compileCommand(args: string[]): Promise<number> {
+  let target: JsTarget = "js";
+  let omitProps = false;
+  let outFile: string | null = null;
+  const files: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--omit-props") omitProps = true;
+    else if (arg === "--target" || arg.startsWith("--target=")) {
+      const val = arg === "--target" ? args[++i] : arg.slice("--target=".length);
+      if (val !== "js" && val !== "ts") throw new UsageError("--target must be 'js' or 'ts'");
+      target = val;
+    } else if (arg === "--out" || arg.startsWith("--out=")) {
+      outFile = (arg === "--out" ? args[++i] : arg.slice("--out=".length)) ?? null;
+      if (!outFile) throw new UsageError("--out requires a file path");
+    } else if (arg.startsWith("-") && arg !== "-") {
+      throw new UsageError(`unknown option '${arg}' for compile`);
+    } else {
+      files.push(arg);
+    }
+  }
+  if (files.length !== 1) throw new UsageError("compile takes exactly one file");
+  const file = files[0]!;
+  const source = await read(file);
+  const label = displayName(file);
+  const result = compileToJs(source, { target, omitProps, sourceLabel: label });
+  if (!result.ok) {
+    if (result.diagnostics.length > 0) report(result.diagnostics, source, label);
+    if (result.error) process.stderr.write(`norn: ${result.error}\n`);
+    return 1;
+  }
+  if (outFile !== null) {
+    writeFileSync(outFile, result.code, "utf8");
+  } else {
+    process.stdout.write(result.code);
   }
   return 0;
 }

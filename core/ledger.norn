@@ -1,0 +1,632 @@
+// Norn core request-ledger state machine and formal invariants (Step 1).
+//
+// Single source of truth:
+// - Checked by `norn check core/ledger.norn`
+// - Formally proved via Z3 by `norn prove core/ledger.norn`
+// - Compiled to runtime code by `norn compile --target ts --omit-props core/ledger.norn`
+
+pub type replyKind =
+  | ReplyOpen
+  | ReplyAnswered
+  | ReplyRefused
+  | ReplyBroke
+  | ReplyNoReply
+  | ReplyCancelled
+  | ReplyRevoked
+
+pub type requestState = {
+  reply: replyKind,
+  holder: string,
+  epoch: int,
+  hasCandidates: bool,
+  delegatedBy: option<string>,
+  by: option<int>,
+  settledAt: option<int>,
+  takenAt: option<int>,
+  isJudge: bool,
+  isAction: bool,
+}
+
+pub type takeOutcome =
+  | Taken(requestState)
+  | TakeRejected(requestState)
+
+pub type settleOutcome =
+  | Settled(requestState, bool)
+  | SettleReturned(requestState, string)
+  | SettleRejected(requestState, string)
+
+pub type delegateOutcome =
+  | Delegated(requestState)
+  | DelegateRejected(requestState, string)
+
+pub type reclaimOutcome =
+  | Reclaimed(requestState, string)
+  | ReclaimRejected(requestState, string)
+
+pub type releaseOutcome =
+  | Released(requestState)
+  | ReleaseRejected(requestState, string)
+
+pub type cancelOutcome =
+  | CancelledNow(requestState)
+  | AlreadyClosed(requestState)
+
+// ---------------------------------------------------------------------------
+// Core helpers & transitions
+
+let epochMatches = (given: option<int>, current: int): bool =>
+  switch given {
+  | None => true
+  | Some(e) => e == current
+  }
+
+let firstTakenAt = (existing: option<int>, now: int): option<int> =>
+  switch existing {
+  | Some(t) => Some(t)
+  | None => Some(now)
+  }
+
+let effectiveFormError = (kind: replyKind, formError: option<string>): option<string> =>
+  if kind == ReplyNoReply || kind == ReplyOpen {
+    Some("NoReply is decided only by the ledger's clock")
+  } else {
+    formError
+  }
+
+// The ledger's own clock closes open requests whose deadline has arrived.
+pub let settleDue = (req: requestState, now: int): requestState =>
+  if req.reply == ReplyOpen {
+    switch req.by {
+    | Some(deadline) if deadline <= now => {
+        ...req,
+        reply: ReplyNoReply,
+        settledAt: Some(deadline),
+      }
+    | _ => req
+    }
+  } else {
+    req
+  }
+
+// One member of an `anyOf` group takes an open group request under a fresh epoch.
+pub let take = (
+  req: requestState,
+  taker: string,
+  takerInCandidates: bool,
+  now: int,
+): takeOutcome => {
+  let current = settleDue(req, now)
+  if current.reply == ReplyOpen && current.hasCandidates && takerInCandidates {
+    Taken({
+      ...current,
+      holder: taker,
+      hasCandidates: false,
+      takenAt: firstTakenAt(current.takenAt, now),
+      epoch: current.epoch + 1,
+    })
+  } else {
+    TakeRejected(current)
+  }
+}
+
+// The first valid answer from the current holder settles a request; stale, wrong-holder,
+// malformed, or post-settlement replies are rejected. A delegate's refusal or failure
+// returns the request to the delegator under a fresh epoch instead of closing it.
+pub let settle = (
+  req: requestState,
+  actor: string,
+  kind: replyKind,
+  formError: option<string>,
+  now: int,
+  epoch: option<int>,
+  actorInCandidates: bool,
+): settleOutcome => {
+  let dueChecked = settleDue(req, now)
+  let checkedErr = effectiveFormError(kind, formError)
+  let autoTake =
+    dueChecked.reply == ReplyOpen &&
+    dueChecked.hasCandidates &&
+    actorInCandidates &&
+    epochMatches(epoch, dueChecked.epoch) &&
+    checkedErr == None
+  let current =
+    if autoTake {
+      {
+        ...dueChecked,
+        holder: actor,
+        hasCandidates: false,
+        takenAt: firstTakenAt(dueChecked.takenAt, now),
+        epoch: dueChecked.epoch + 1,
+      }
+    } else {
+      dueChecked
+    }
+  let effectiveEpoch = if autoTake { Some(current.epoch) } else { epoch }
+  if current.reply != ReplyOpen {
+    SettleRejected(current, "The request has already ended")
+  } else if current.holder != actor || !epochMatches(effectiveEpoch, current.epoch) {
+    SettleRejected(current, "Not the request's holder")
+  } else {
+    switch checkedErr {
+    | Some(err) => SettleRejected(current, err)
+    | None =>
+      switch current.delegatedBy {
+      | Some(delegator) if kind == ReplyRefused || kind == ReplyBroke =>
+        SettleReturned(
+          {
+            ...current,
+            holder: delegator,
+            delegatedBy: None,
+            epoch: current.epoch + 1,
+          },
+          delegator,
+        )
+      | _ => {
+          let nextTakenAt =
+            if kind == ReplyAnswered {
+              firstTakenAt(current.takenAt, now)
+            } else {
+              current.takenAt
+            }
+          Settled(
+            {
+              ...current,
+              reply: kind,
+              settledAt: Some(now),
+              takenAt: nextTakenAt,
+            },
+            autoTake,
+          )
+        }
+      }
+    }
+  }
+}
+
+// The current holder delegates an open, non-host, taken, non-delegated request once
+// to a valid non-excluded participant under a fresh epoch.
+pub let delegate = (
+  req: requestState,
+  from: string,
+  to: string,
+  now: int,
+  epoch: option<int>,
+  validTarget: bool,
+  targetExcluded: bool,
+): delegateOutcome => {
+  let current = settleDue(req, now)
+  if current.reply != ReplyOpen {
+    DelegateRejected(current, "The request has already ended")
+  } else if current.isJudge {
+    DelegateRejected(current, "Only the host's judge decides a judgement")
+  } else if current.isAction {
+    DelegateRejected(current, "The host performs an action; it is nobody's to delegate")
+  } else if current.hasCandidates {
+    DelegateRejected(current, "Nobody of the group has taken the request yet")
+  } else if current.holder != from || !epochMatches(epoch, current.epoch) {
+    DelegateRejected(current, "Not the request's holder")
+  } else if current.delegatedBy != None {
+    DelegateRejected(
+      current,
+      "A delegate answers the request or gives it back; they cannot delegate it again",
+    )
+  } else if !validTarget || to == "@judge" {
+    DelegateRejected(
+      current,
+      "A request is delegated to one participant, as in @alice or @codex:2",
+    )
+  } else if to == from {
+    DelegateRejected(current, "The holder already holds the request")
+  } else if targetExcluded {
+    DelegateRejected(current, "The request leaves out " ++ to)
+  } else {
+    Delegated({
+      ...current,
+      holder: to,
+      delegatedBy: Some(from),
+      epoch: current.epoch + 1,
+    })
+  }
+}
+
+// Whoever delegated an open request may reclaim it under a fresh epoch.
+pub let reclaim = (req: requestState, by: string, now: int): reclaimOutcome => {
+  let current = settleDue(req, now)
+  if current.reply != ReplyOpen {
+    ReclaimRejected(current, "The request has already ended")
+  } else {
+    switch current.delegatedBy {
+    | Some(delegator) if delegator == by =>
+      Reclaimed(
+        {
+          ...current,
+          holder: by,
+          delegatedBy: None,
+          epoch: current.epoch + 1,
+        },
+        current.holder,
+      )
+    | _ => ReclaimRejected(current, by ++ " has not delegated the request")
+    }
+  }
+}
+
+// The holder of a previously taken group request may release it back to the pool
+// under a fresh epoch.
+pub let release = (
+  req: requestState,
+  holder: string,
+  now: int,
+  epoch: option<int>,
+  hasPool: bool,
+  groupHolder: string,
+): releaseOutcome => {
+  let current = settleDue(req, now)
+  if current.reply != ReplyOpen {
+    ReleaseRejected(current, "The request has already ended")
+  } else if current.hasCandidates {
+    ReleaseRejected(current, "Nobody of the group has taken the request yet")
+  } else if current.holder != holder || !epochMatches(epoch, current.epoch) {
+    ReleaseRejected(current, "Not the request's holder")
+  } else if !hasPool {
+    ReleaseRejected(
+      current,
+      "Only a group request offered with anyOf can be released back to the pool",
+    )
+  } else {
+    Released({
+      ...current,
+      holder: groupHolder,
+      hasCandidates: true,
+      delegatedBy: None,
+      takenAt: None,
+      epoch: current.epoch + 1,
+    })
+  }
+}
+
+// External stop / cancellation closes only still-open requests.
+pub let cancel = (req: requestState, now: int): cancelOutcome => {
+  let current = settleDue(req, now)
+  if current.reply == ReplyOpen {
+    CancelledNow({
+      ...current,
+      reply: ReplyCancelled,
+      settledAt: Some(now),
+    })
+  } else {
+    AlreadyClosed(current)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Formal properties verified universally by `norn prove` (SMT-LIB2 / Z3)
+
+let settleState = (outcome: settleOutcome): requestState =>
+  switch outcome {
+  | Settled(next, _) => next
+  | SettleReturned(next, _) => next
+  | SettleRejected(next, _) => next
+  }
+
+let delegateState = (outcome: delegateOutcome): requestState =>
+  switch outcome {
+  | Delegated(next) => next
+  | DelegateRejected(next, _) => next
+  }
+
+let reclaimState = (outcome: reclaimOutcome): requestState =>
+  switch outcome {
+  | Reclaimed(next, _) => next
+  | ReclaimRejected(next, _) => next
+  }
+
+let takeState = (outcome: takeOutcome): requestState =>
+  switch outcome {
+  | Taken(next) => next
+  | TakeRejected(next) => next
+  }
+
+let releaseState = (outcome: releaseOutcome): requestState =>
+  switch outcome {
+  | Released(next) => next
+  | ReleaseRejected(next, _) => next
+  }
+
+let cancelState = (outcome: cancelOutcome): requestState =>
+  switch outcome {
+  | CancelledNow(next) => next
+  | AlreadyClosed(next) => next
+  }
+
+let isExpired = (req: requestState, now: int): bool =>
+  switch req.by {
+  | Some(deadline) => deadline <= now
+  | None => false
+  }
+
+// 1. Once a request is settled (including Cancelled/Revoked/NoReply), settle cannot change it.
+pub let prop_settled_immutable_settle = (
+  req: requestState,
+  actor: string,
+  kind: replyKind,
+  formError: option<string>,
+  now: int,
+  epoch: option<int>,
+  actorInCandidates: bool,
+): bool =>
+  if req.reply == ReplyOpen {
+    true
+  } else {
+    switch settle(req, actor, kind, formError, now, epoch, actorInCandidates) {
+    | SettleRejected(next, _) => next == req
+    | _ => false
+    }
+  }
+
+// 2. Once settled, delegate cannot modify the request.
+pub let prop_settled_immutable_delegate = (
+  req: requestState,
+  from: string,
+  to: string,
+  now: int,
+  epoch: option<int>,
+  validTarget: bool,
+  targetExcluded: bool,
+): bool =>
+  if req.reply == ReplyOpen {
+    true
+  } else {
+    switch delegate(req, from, to, now, epoch, validTarget, targetExcluded) {
+    | DelegateRejected(next, _) => next == req
+    | _ => false
+    }
+  }
+
+// 3. Once settled, reclaim cannot modify the request.
+pub let prop_settled_immutable_reclaim = (
+  req: requestState,
+  by: string,
+  now: int,
+): bool =>
+  if req.reply == ReplyOpen {
+    true
+  } else {
+    switch reclaim(req, by, now) {
+    | ReclaimRejected(next, _) => next == req
+    | _ => false
+    }
+  }
+
+// 4. Once settled, take cannot modify the request.
+pub let prop_settled_immutable_take = (
+  req: requestState,
+  taker: string,
+  takerInCandidates: bool,
+  now: int,
+): bool =>
+  if req.reply == ReplyOpen {
+    true
+  } else {
+    switch take(req, taker, takerInCandidates, now) {
+    | TakeRejected(next) => next == req
+    | _ => false
+    }
+  }
+
+// 5. Once settled, release cannot modify the request.
+pub let prop_settled_immutable_release = (
+  req: requestState,
+  holder: string,
+  now: int,
+  epoch: option<int>,
+  hasPool: bool,
+  groupHolder: string,
+): bool =>
+  if req.reply == ReplyOpen {
+    true
+  } else {
+    switch release(req, holder, now, epoch, hasPool, groupHolder) {
+    | ReleaseRejected(next, _) => next == req
+    | _ => false
+    }
+  }
+
+// 6. Once settled, cancel leaves the original reply and state intact.
+pub let prop_settled_immutable_cancel = (req: requestState, now: int): bool =>
+  if req.reply == ReplyOpen {
+    true
+  } else {
+    switch cancel(req, now) {
+    | AlreadyClosed(next) => next == req
+    | _ => false
+    }
+  }
+
+// 7. Every transition keeps epoch monotonic, and any holder change strictly increments epoch.
+pub let prop_epoch_monotonic_and_holder_fenced = (
+  req: requestState,
+  actor: string,
+  to: string,
+  kind: replyKind,
+  formError: option<string>,
+  now: int,
+  epoch: option<int>,
+  inCand: bool,
+  validTarget: bool,
+  targetExcluded: bool,
+  hasPool: bool,
+  groupHolder: string,
+): bool => {
+  let ok = (next: requestState): bool =>
+    next.epoch >= req.epoch && (next.holder == req.holder || next.epoch > req.epoch)
+  ok(settleDue(req, now)) &&
+  ok(takeState(take(req, actor, inCand, now))) &&
+  ok(settleState(settle(req, actor, kind, formError, now, epoch, inCand))) &&
+  ok(delegateState(delegate(req, actor, to, now, epoch, validTarget, targetExcluded))) &&
+  ok(reclaimState(reclaim(req, actor, now))) &&
+  ok(releaseState(release(req, actor, now, epoch, hasPool, groupHolder))) &&
+  ok(cancelState(cancel(req, now)))
+}
+
+// 8. A stale epoch is always rejected by settle, delegate, and release.
+pub let prop_stale_epoch_rejected = (
+  req: requestState,
+  actor: string,
+  to: string,
+  kind: replyKind,
+  formError: option<string>,
+  now: int,
+  staleEpoch: int,
+  inCand: bool,
+  validTarget: bool,
+  targetExcluded: bool,
+  hasPool: bool,
+  groupHolder: string,
+): bool =>
+  if staleEpoch == req.epoch {
+    true
+  } else {
+    let settleOk =
+      switch settle(req, actor, kind, formError, now, Some(staleEpoch), inCand) {
+      | SettleRejected(_, _) => true
+      | _ => false
+      }
+    let delegateOk =
+      switch delegate(req, actor, to, now, Some(staleEpoch), validTarget, targetExcluded) {
+      | DelegateRejected(_, _) => true
+      | _ => false
+      }
+    let releaseOk =
+      switch release(req, actor, now, Some(staleEpoch), hasPool, groupHolder) {
+      | ReleaseRejected(_, _) => true
+      | _ => false
+      }
+    settleOk && delegateOk && releaseOk
+  }
+
+// 9. When a request has a single holder (not awaiting group take), another actor cannot settle, delegate, or release it.
+pub let prop_wrong_holder_rejected = (
+  req: requestState,
+  actor: string,
+  to: string,
+  kind: replyKind,
+  formError: option<string>,
+  now: int,
+  epoch: option<int>,
+  validTarget: bool,
+  targetExcluded: bool,
+  hasPool: bool,
+  groupHolder: string,
+): bool =>
+  if req.hasCandidates || actor == req.holder {
+    true
+  } else {
+    let settleOk =
+      switch settle(req, actor, kind, formError, now, epoch, false) {
+      | SettleRejected(_, _) => true
+      | _ => false
+      }
+    let delegateOk =
+      switch delegate(req, actor, to, now, epoch, validTarget, targetExcluded) {
+      | DelegateRejected(_, _) => true
+      | _ => false
+      }
+    let releaseOk =
+      switch release(req, actor, now, epoch, hasPool, groupHolder) {
+      | ReleaseRejected(_, _) => true
+      | _ => false
+      }
+    settleOk && delegateOk && releaseOk
+  }
+
+// 10. A delegate refusing or failing never settles the request; it returns to the delegator
+// under a strictly newer epoch, fencing off any subsequent reply from the former delegate.
+pub let prop_delegated_refusal_returns_and_fences = (
+  req: requestState,
+  delegator: string,
+  kind: replyKind,
+  now: int,
+  later: int,
+  lateKind: replyKind,
+): bool =>
+  if req.reply != ReplyOpen || req.hasCandidates || isExpired(req, now) {
+    true
+  } else if req.delegatedBy != Some(delegator) || (kind != ReplyRefused && kind != ReplyBroke) {
+    true
+  } else {
+    let oldHolder = req.holder
+    let oldEpoch = req.epoch
+    switch settle(req, oldHolder, kind, None, now, Some(oldEpoch), false) {
+    | SettleReturned(next, returnedTo) => {
+        let lateBlocked =
+          switch settle(next, oldHolder, lateKind, None, later, Some(oldEpoch), false) {
+          | SettleRejected(_, _) => true
+          | _ => false
+          }
+        returnedTo == delegator &&
+        next.reply == ReplyOpen &&
+        next.holder == delegator &&
+        next.delegatedBy == None &&
+        next.epoch == oldEpoch + 1 &&
+        lateBlocked
+      }
+    | _ => false
+    }
+  }
+
+// 11. Delegation rejects self-delegation, excluded participants, @judge, and second-hop delegation.
+pub let prop_delegate_guards = (
+  req: requestState,
+  from: string,
+  to: string,
+  now: int,
+  epoch: option<int>,
+  validTarget: bool,
+  targetExcluded: bool,
+): bool =>
+  if !(to == from || targetExcluded || to == "@judge" || req.delegatedBy != None) {
+    true
+  } else {
+    switch delegate(req, from, to, now, epoch, validTarget, targetExcluded) {
+    | DelegateRejected(_, _) => true
+    | _ => false
+    }
+  }
+
+// 12. Participants can never directly settle a request with NoReply; only the clock (`settleDue`) can.
+pub let prop_noreply_only_by_clock = (
+  req: requestState,
+  actor: string,
+  formError: option<string>,
+  now: int,
+  epoch: option<int>,
+  inCand: bool,
+): bool =>
+  if req.reply != ReplyOpen || isExpired(req, now) {
+    true
+  } else {
+    switch settle(req, actor, ReplyNoReply, formError, now, epoch, inCand) {
+    | SettleRejected(next, _) => next.reply == ReplyOpen
+    | _ => false
+    }
+  }
+
+// 13. After cancellation, any late reply (even from the previous holder with matching epoch) is rejected.
+pub let prop_cancelled_rejects_late_reply = (
+  req: requestState,
+  now1: int,
+  now2: int,
+  actor: string,
+  kind: replyKind,
+  formError: option<string>,
+  epoch: option<int>,
+  inCand: bool,
+): bool => {
+  let afterCancel = cancelState(cancel(req, now1))
+  switch settle(afterCancel, actor, kind, formError, now2, epoch, inCand) {
+  | SettleRejected(afterLate, _) => afterLate.reply == afterCancel.reply
+  | _ => false
+  }
+}

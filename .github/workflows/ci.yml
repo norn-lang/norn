@@ -17,8 +17,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y z3
       - run: npm ci
       - run: npm run typecheck
       - run: npx tsc --noEmit -p tsconfig.browser.json
+      - run: npm run norn -- check core/ledger.norn
+      - run: npm run norn -- prove core/ledger.norn
       - run: npm test
       - run: npm run playground:build
