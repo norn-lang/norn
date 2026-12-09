@@ -1,6 +1,6 @@
 import type { ReportForm } from "../frontend/check/forms.ts";
 import { compileAstJson, type Code } from "./code.ts";
-import { advance, collectEnvironments, resume, resumeThrough, runPure, start, startClosure, type Effect, type Machine, type Through } from "./machine.ts";
+import { advance, captureValue, collectEnvironments, resume, resumeThrough, runPure, start, startClosure, type Effect, type Machine, type Through } from "./machine.ts";
 import { sha256 } from "./sha256.ts";
 import { eventKey, show, text, unit, variant, type Value } from "./value.ts";
 import type {
@@ -888,7 +888,7 @@ export function* slicesContinuation(
       };
       const childOutcome = yield* driveFiber(childFiber);
       if (childOutcome.kind === "done") {
-        childReq.reply = { tag: "Answered", value: childOutcome.value };
+        childReq.reply = { tag: "Answered", value: captureValue(childMachine, childOutcome.value) };
         childReq.settledAt = now;
         delete cont.fibers[childFiberId];
         cancelSpawn(childReqId);
@@ -1358,7 +1358,7 @@ export function* slicesContinuation(
       }
       const outcome = yield* driveFiber(fiber);
       if (outcome.kind === "done") {
-        req.reply = { tag: "Answered", value: outcome.value };
+        req.reply = { tag: "Answered", value: captureValue(fiber.machine, outcome.value) };
         req.settledAt = now;
         delete cont.fibers[fid];
         cancelSpawn(req.id);
