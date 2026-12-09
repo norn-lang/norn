@@ -6,8 +6,10 @@ import { test } from "node:test";
 import { compileToSmt, proveSource } from "../../src/backend/index.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
-const ledgerCorePath = new URL("../../core/ledger.norn", import.meta.url);
-const ledgerCoreSource = readFileSync(ledgerCorePath, "utf8");
+const ledgerCoreSource = readFileSync(new URL("../../core/ledger.norn", import.meta.url), "utf8");
+const envCoreSource = readFileSync(new URL("../../core/env.norn", import.meta.url), "utf8");
+const fiberCoreSource = readFileSync(new URL("../../core/fiber.norn", import.meta.url), "utf8");
+const policiesSource = readFileSync(new URL("../../core/policies.norn", import.meta.url), "utf8");
 
 function hasZ3(): boolean {
   const probe = spawnSync("z3", ["--version"], { encoding: "utf8" });
@@ -155,4 +157,49 @@ test("CLI `norn prove` verifies core/ledger.norn in text and JSON modes", { skip
   const parsed = JSON.parse(jsonRun.stdout) as { allProved: boolean; results: { name: string; verdict: string }[] };
   assert.equal(parsed.allProved, true);
   assert.equal(parsed.results.length, 13);
+});
+
+test("Z3 proves all 8 core/env.norn, 10 core/fiber.norn, and 6 core/policies.norn invariants universally", { skip: !z3Available && !process.env.CI }, () => {
+  const suites: { name: string; source: string; expectedCount: number }[] = [
+    { name: "core/env.norn", source: envCoreSource, expectedCount: 8 },
+    { name: "core/fiber.norn", source: fiberCoreSource, expectedCount: 10 },
+    { name: "core/policies.norn", source: policiesSource, expectedCount: 6 },
+  ];
+  for (const s of suites) {
+    const res = proveSource(s.source);
+    assert.equal(res.ok, true, `SMT compile failed for ${s.name}`);
+    assert.equal(res.results.length, s.expectedCount, `Unexpected theorem count in ${s.name}`);
+    for (const r of res.results) {
+      assert.equal(
+        r.verdict,
+        "proved",
+        `${s.name}:${r.name} expected proved, got ${r.verdict}${r.counterexample ? `\n${r.counterexample}` : ""}${r.detail ? `\n${r.detail}` : ""}`,
+      );
+    }
+    assert.equal(res.allProved, true, `Not all proved in ${s.name}`);
+  }
+});
+
+test("Z3 refutes mutated env, fiber, and real Admission policy bugs with counterexamples", { skip: !z3Available && !process.env.CI }, () => {
+  // 1. Mutate core/env.norn so sub-machine overwrites caller-owned env (< parentNext).
+  const badEnv = envCoreSource.replace(`if envIndex >= parentNext {`, `if envIndex >= 0 {`);
+  const envRes = proveSource(badEnv, { only: ["prop_submachine_never_overwrites_caller"] });
+  assert.equal(envRes.ok, true);
+  assert.equal(envRes.results[0]!.verdict, "refuted");
+
+  // 2. Mutate core/fiber.norn so inScope omits "/" delimiter (classic sibling-prefix collision bug).
+  const badFiber = fiberCoreSource.replace(
+    `targetScope == scopePrefix || String.startsWith(targetScope, scopePrefix ++ "/")`,
+    `String.startsWith(targetScope, scopePrefix)`,
+  );
+  const fiberRes = proveSource(badFiber, { only: ["prop_in_scope_no_sibling_collision"] });
+  assert.equal(fiberRes.ok, true);
+  assert.equal(fiberRes.results[0]!.verdict, "refuted");
+
+  // 3. Mutate core/policies.norn so @Daniel accidentally gets auto-Allow on prod-* secrets.
+  const badPolicy = policiesSource.replace(`if req.owner == "@Daniel" {\n      AlsoAsk(@Daniel)`, `if req.owner == "@Daniel" {\n      Allow`);
+  const policyRes = proveSource(badPolicy, { only: ["prop_prod_secret_never_auto_allowed"] });
+  assert.equal(policyRes.ok, true);
+  assert.equal(policyRes.results[0]!.verdict, "refuted");
+  assert.match(policyRes.results[0]!.counterexample ?? "", /prod-/);
 });

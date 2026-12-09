@@ -1,0 +1,106 @@
+// Real Norn admission policy and decision-rule formal verification examples (Step 2A).
+//
+// Uses Norn's built-in `Admission.request`, `Admission.work`, `admission`
+// (`Allow | Deny(string) | AlsoAsk(participant)`), `participant`, and `reply<'a>`
+// (`Answered | Refused | Broke | NoReply | Cancelled | Revoked`).
+//
+// Verified directly via:
+//   norn check core/policies.norn
+//   norn prove core/policies.norn
+
+// Production secret admission policy:
+// - Production secrets (`prod-*`) can NEVER be auto-allowed: non-owners are denied,
+//   owners must obtain explicit approval from @Daniel.
+// - Non-production secrets require a pinned program work item whose digest matches
+//   an approved digest; unpinned ad-hoc runs always ask @Daniel.
+pub let secretAdmissionPolicy = (req: Admission.request, approvedDigest: string): admission =>
+  if req.what == "secret.use" && String.startsWith(req.target, "prod-") {
+    if req.owner == "@Daniel" {
+      AlsoAsk(@Daniel)
+    } else {
+      Deny("production secrets require owner approval")
+    }
+  } else {
+    switch req.work {
+    | Some(w) if w.digest == approvedDigest => Allow
+    | Some(_) => AlsoAsk(@Daniel)
+    | None => AlsoAsk(@Daniel)
+    }
+  }
+
+// Pure decision outcome matching `Std.decide` (spec §8):
+// - Answered(choice) -> Decided(choice)
+// - NoReply -> Decided(recommend) (ONLY on clock timeout)
+// - Refused / Broke / Cancelled / Revoked -> FailedDecision (never defaults to recommend)
+pub type decisionResult =
+  | Decided(string)
+  | FailedDecision
+
+pub let resolveDecision = (outcome: reply<string>, recommend: string): decisionResult =>
+  switch outcome {
+  | Answered(choice) => Decided(choice)
+  | NoReply => Decided(recommend)
+  | Refused(_) => FailedDecision
+  | Broke(_) => FailedDecision
+  | Cancelled => FailedDecision
+  | Revoked => FailedDecision
+  }
+
+// ---------------------------------------------------------------------------
+// Formal properties verified universally by `norn prove` (SMT-LIB2 / Z3)
+
+// 1. No production secret (`prod-*`) can EVER be auto-allowed, for any owner,
+// place, program, or approvedDigest.
+pub let prop_prod_secret_never_auto_allowed = (
+  req: Admission.request,
+  approvedDigest: string,
+): bool =>
+  if req.what != "secret.use" || !String.startsWith(req.target, "prod-") {
+    true
+  } else {
+    secretAdmissionPolicy(req, approvedDigest) != Allow
+  }
+
+// 2. Unpinned ad-hoc runs (work == None) are NEVER auto-allowed.
+pub let prop_unpinned_work_never_auto_allowed = (
+  req: Admission.request,
+  approvedDigest: string,
+): bool =>
+  if Option.isSome(req.work) {
+    true
+  } else {
+    secretAdmissionPolicy(req, approvedDigest) != Allow
+  }
+
+// 3. A non-prod request from a pinned program with matching approvedDigest is allowed.
+pub let prop_approved_nonprod_work_allowed = (
+  req: Admission.request,
+  approvedDigest: string,
+): bool =>
+  if req.what == "secret.use" && String.startsWith(req.target, "prod-") {
+    true
+  } else {
+    switch req.work {
+    | Some(w) if w.digest == approvedDigest => secretAdmissionPolicy(req, approvedDigest) == Allow
+    | _ => true
+    }
+  }
+
+// 4. Std.decide returns the participant's explicit choice whenever Answered.
+pub let prop_decide_respects_answer = (choice: string, recommend: string): bool =>
+  resolveDecision(Answered(choice), recommend) == Decided(choice)
+
+// 5. Std.decide takes the declared default on NoReply (timeout).
+pub let prop_decide_defaults_on_noreply = (recommend: string): bool =>
+  resolveDecision(NoReply, recommend) == Decided(recommend)
+
+// 6. Refused, Broke, Cancelled, and Revoked NEVER silently fall back to `recommend`.
+pub let prop_decide_never_defaults_on_failure = (
+  outcome: reply<string>,
+  recommend: string,
+): bool =>
+  switch outcome {
+  | Answered(_) => true
+  | NoReply => true
+  | _ => resolveDecision(outcome, recommend) == FailedDecision
+  }

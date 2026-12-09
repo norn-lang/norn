@@ -424,6 +424,8 @@ export interface PassOptions {
   commit?: boolean;
   /** How long a pass may compute without reaching a wait. */
   steps?: number;
+  /** Optional per-slice VM step quantum (defaults to 10_000); useful for slice-invariance testing. */
+  sliceSteps?: number;
   /**
    * The author's current authority for an effect the ledger does not hold yet
    * (spec §10). Without it, a waited request ends `Revoked` and anything else
