@@ -1,4 +1,5 @@
-// Real Norn admission policy and decision-rule formal verification examples (Step 2A).
+// Real Norn admission policy, two-phase Actions authorization, and Std combinator
+// formal verification models (Steps 2 & 3).
 //
 // Uses Norn's built-in `Admission.request`, `Admission.work`, `admission`
 // (`Allow | Deny(string) | AlsoAsk(participant)`), `participant`, and `reply<'a>`
@@ -8,11 +9,9 @@
 //   norn check core/policies.norn
 //   norn prove core/policies.norn
 
-// Production secret admission policy:
-// - Production secrets (`prod-*`) can NEVER be auto-allowed: non-owners are denied,
-//   owners must obtain explicit approval from @Daniel.
-// - Non-production secrets require a pinned program work item whose digest matches
-//   an approved digest; unpinned ad-hoc runs always ask @Daniel.
+// ---------------------------------------------------------------------------
+// 1. Production secret admission policy
+
 pub let secretAdmissionPolicy = (req: Admission.request, approvedDigest: string): admission =>
   if req.what == "secret.use" && String.startsWith(req.target, "prod-") {
     if req.owner == "@Daniel" {
@@ -28,10 +27,9 @@ pub let secretAdmissionPolicy = (req: Admission.request, approvedDigest: string)
     }
   }
 
-// Pure decision outcome matching `Std.decide` (spec §8):
-// - Answered(choice) -> Decided(choice)
-// - NoReply -> Decided(recommend) (ONLY on clock timeout)
-// - Refused / Broke / Cancelled / Revoked -> FailedDecision (never defaults to recommend)
+// ---------------------------------------------------------------------------
+// 2. Pure decision outcome matching `Std.decide` (spec §8)
+
 pub type decisionResult =
   | Decided(string)
   | FailedDecision
@@ -47,10 +45,67 @@ pub let resolveDecision = (outcome: reply<string>, recommend: string): decisionR
   }
 
 // ---------------------------------------------------------------------------
+// 3. Two-phase `Actions.prepare` -> `Actions.perform` authorization (spec §6.3, §18)
+
+pub type preparedTokenState = {
+  approved: bool,
+  consumed: bool,
+  programEnded: bool,
+  revoked: bool,
+  approvedAt: int,
+  maxValidityMs: int,
+  approverStillAuthorized: bool,
+  connectionUnchanged: bool,
+}
+
+pub type performOutcome =
+  | PerformAllowed(preparedTokenState)
+  | PerformDenied(string)
+
+// Atomically checks all 6 safety invariants before claiming a prepared action for execution.
+// Once allowed, marks `consumed: true` so the same approval can NEVER execute twice.
+pub let claimPreparedAction = (token: preparedTokenState, now: int): performOutcome =>
+  if !token.approved {
+    PerformDenied("action was not approved")
+  } else if token.consumed {
+    PerformDenied("prepared action already performed")
+  } else if token.programEnded {
+    PerformDenied("program ended; unused approvals are void")
+  } else if token.revoked {
+    PerformDenied("approval revoked")
+  } else if now < token.approvedAt || now > token.approvedAt + token.maxValidityMs {
+    PerformDenied("approval expired")
+  } else if !token.approverStillAuthorized || !token.connectionUnchanged {
+    PerformDenied("authority or connected account changed")
+  } else {
+    PerformAllowed({ ...token, consumed: true })
+  }
+
+// ---------------------------------------------------------------------------
+// 4. `Std.quorum` threshold & remaining-cancellation semantics
+
+pub type quorumStatus =
+  | QuorumMet(int)
+  | QuorumWaiting
+  | QuorumImpossible
+
+pub let evaluateQuorum = (
+  answeredCount: int,
+  needed: int,
+  remainingOpen: int,
+): quorumStatus =>
+  if needed <= 0 || answeredCount >= needed {
+    QuorumMet(remainingOpen)
+  } else if answeredCount + remainingOpen < needed {
+    QuorumImpossible
+  } else {
+    QuorumWaiting
+  }
+
+// ---------------------------------------------------------------------------
 // Formal properties verified universally by `norn prove` (SMT-LIB2 / Z3)
 
-// 1. No production secret (`prod-*`) can EVER be auto-allowed, for any owner,
-// place, program, or approvedDigest.
+// 1. No production secret (`prod-*`) can EVER be auto-allowed.
 pub let prop_prod_secret_never_auto_allowed = (
   req: Admission.request,
   approvedDigest: string,
@@ -103,4 +158,109 @@ pub let prop_decide_never_defaults_on_failure = (
   | Answered(_) => true
   | NoReply => true
   | _ => resolveDecision(outcome, recommend) == FailedDecision
+  }
+
+// 7. Actions.perform NEVER executes an unapproved action.
+pub let prop_perform_requires_approval = (token: preparedTokenState, now: int): bool =>
+  if token.approved {
+    true
+  } else {
+    switch claimPreparedAction(token, now) {
+    | PerformDenied(_) => true
+    | PerformAllowed(_) => false
+    }
+  }
+
+// 8. At-most-once execution: after a successful claim, a second claim is ALWAYS denied.
+pub let prop_perform_at_most_once = (
+  token: preparedTokenState,
+  now1: int,
+  now2: int,
+): bool =>
+  switch claimPreparedAction(token, now1) {
+  | PerformDenied(_) => true
+  | PerformAllowed(afterFirst) =>
+    switch claimPreparedAction(afterFirst, now2) {
+    | PerformDenied(_) => afterFirst.consumed
+    | PerformAllowed(_) => false
+    }
+  }
+
+// 9. Expired approvals (past approvedAt + maxValidityMs) are ALWAYS denied.
+pub let prop_perform_blocked_after_expiry = (token: preparedTokenState, now: int): bool =>
+  if now <= token.approvedAt + token.maxValidityMs {
+    true
+  } else {
+    switch claimPreparedAction(token, now) {
+    | PerformDenied(_) => true
+    | PerformAllowed(_) => false
+    }
+  }
+
+// 10. Ended programs or revoked approvals can NEVER perform an action.
+pub let prop_perform_blocked_after_end_or_revoke = (
+  token: preparedTokenState,
+  now: int,
+): bool =>
+  if !token.programEnded && !token.revoked {
+    true
+  } else {
+    switch claimPreparedAction(token, now) {
+    | PerformDenied(_) => true
+    | PerformAllowed(_) => false
+    }
+  }
+
+// 11. Live authority and unchanged connection are strictly required at perform time.
+pub let prop_perform_requires_live_authority = (
+  token: preparedTokenState,
+  now: int,
+): bool =>
+  if token.approverStillAuthorized && token.connectionUnchanged {
+    true
+  } else {
+    switch claimPreparedAction(token, now) {
+    | PerformDenied(_) => true
+    | PerformAllowed(_) => false
+    }
+  }
+
+// 12. Quorum NEVER succeeds when answeredCount < needed (for positive needed).
+pub let prop_quorum_never_succeeds_under_threshold = (
+  answeredCount: int,
+  needed: int,
+  remainingOpen: int,
+): bool =>
+  if needed <= 0 || answeredCount >= needed {
+    true
+  } else {
+    switch evaluateQuorum(answeredCount, needed, remainingOpen) {
+    | QuorumMet(_) => false
+    | _ => true
+    }
+  }
+
+// 13. When quorum is met, ALL remaining open requests are scheduled for cancellation.
+pub let prop_quorum_cancels_remaining_on_success = (
+  answeredCount: int,
+  needed: int,
+  remainingOpen: int,
+): bool =>
+  if answeredCount < needed || needed <= 0 {
+    true
+  } else {
+    evaluateQuorum(answeredCount, needed, remainingOpen) == QuorumMet(remainingOpen)
+  }
+
+// 14. Quorum reports Impossible iff threshold is unreachable with all remaining open requests.
+pub let prop_quorum_impossible_iff_unreachable = (
+  answeredCount: int,
+  needed: int,
+  remainingOpen: int,
+): bool =>
+  if needed <= 0 || answeredCount >= needed {
+    true
+  } else {
+    (evaluateQuorum(answeredCount, needed, remainingOpen) == QuorumImpossible) ==
+    (answeredCount + remainingOpen < needed)
   }

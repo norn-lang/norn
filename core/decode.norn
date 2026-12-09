@@ -1,0 +1,155 @@
+// Norn core JSON.decode & Form runtime type-contract verification model (Step 3).
+//
+// Closes the `JSON.decode` runtime soundness gap: decoded JSON values MUST
+// conform to the statically inferred target Form before returning `Ok(value)`.
+//
+// Single source of truth:
+// - Checked by `norn check core/decode.norn`
+// - Formally proved via Z3 by `norn prove core/decode.norn`
+// - Compiled to `src/runtime/generated/decode_core.ts` and wired into `src/runtime/machine.ts` & `src/runtime/form.ts`
+
+pub type jsonValueTag =
+  | TagInt
+  | TagFloat
+  | TagString
+  | TagBool
+  | TagUnit
+  | TagList
+  | TagRecord
+  | TagOther
+
+pub type expectedBaseForm =
+  | ExpectAny
+  | ExpectJson
+  | ExpectInt
+  | ExpectFloat
+  | ExpectString
+  | ExpectBool
+  | ExpectUnit
+
+pub type decodeDecision =
+  | DecodeOk
+  | DecodeErr(string)
+
+pub type fieldCheckDecision =
+  | FieldOk
+  | FieldMissing
+  | FieldTypeMismatch
+
+// Checks whether a runtime value tag conforms to an expected base Form.
+// Note: JSON has a single numeric type, so `ExpectFloat` accepts both `TagFloat`
+// and `TagInt` (widened to float at runtime), while `ExpectInt` requires `TagInt`.
+pub let baseFormMatches = (expected: expectedBaseForm, actual: jsonValueTag): bool =>
+  switch expected {
+  | ExpectAny => true
+  | ExpectJson => true
+  | ExpectInt => actual == TagInt
+  | ExpectFloat => actual == TagFloat || actual == TagInt
+  | ExpectString => actual == TagString
+  | ExpectBool => actual == TagBool
+  | ExpectUnit => actual == TagUnit
+  }
+
+// Validates a single required record field using own-property presence (`Object.hasOwn`)
+// so prototype keys like `__proto__` can never spoof a missing field.
+pub let checkRecordField = (hasOwnField: bool, fieldFormValid: bool): fieldCheckDecision =>
+  if !hasOwnField {
+    FieldMissing
+  } else if !fieldFormValid {
+    FieldTypeMismatch
+  } else {
+    FieldOk
+  }
+
+// Validates a record's overall shape given required-field validity and extra-field count.
+pub let checkRecordShape = (
+  allRequiredValid: bool,
+  extraFieldCount: int,
+  ignoreExtra: bool,
+): decodeDecision =>
+  if !allRequiredValid {
+    DecodeErr("record field mismatch")
+  } else if !ignoreExtra && extraFieldCount > 0 {
+    DecodeErr("unexpected extra field")
+  } else {
+    DecodeOk
+  }
+
+// Master gate for `JSON.decode`: returns `DecodeOk` if and only if JSON parsing
+// succeeded, target type is not a sealed external opaque type, and the decoded
+// value matches the statically elaborated target `ReportForm`.
+pub let decodeGate = (
+  parseOk: bool,
+  targetIsSealedOpaque: bool,
+  formValid: bool,
+): decodeDecision =>
+  if !parseOk {
+    DecodeErr("invalid JSON syntax")
+  } else if targetIsSealedOpaque {
+    DecodeErr("cannot decode sealed opaque type")
+  } else if !formValid {
+    DecodeErr("decoded JSON does not match target type")
+  } else {
+    DecodeOk
+  }
+
+// ---------------------------------------------------------------------------
+// Formal properties verified universally by `norn prove` (SMT-LIB2 / Z3)
+
+// 1. Invalid JSON syntax is always rejected.
+pub let prop_parse_error_always_rejected = (
+  targetIsOpaque: bool,
+  formValid: bool,
+): bool =>
+  decodeGate(false, targetIsOpaque, formValid) != DecodeOk
+
+// 2. Sealed external opaque types can NEVER be constructed by JSON.decode.
+pub let prop_opaque_never_decoded = (parseOk: bool, formValid: bool): bool =>
+  decodeGate(parseOk, true, formValid) != DecodeOk
+
+// 3. Any form/type mismatch in decoded JSON NEVER returns Ok.
+pub let prop_form_mismatch_never_returns_ok = (
+  parseOk: bool,
+  targetIsOpaque: bool,
+): bool =>
+  decodeGate(parseOk, targetIsOpaque, false) != DecodeOk
+
+// 4. DecodeOk holds if and only if parse succeeded, target is non-opaque, and form matches.
+pub let prop_ok_iff_all_guards_hold = (
+  parseOk: bool,
+  targetIsOpaque: bool,
+  formValid: bool,
+): bool =>
+  (decodeGate(parseOk, targetIsOpaque, formValid) == DecodeOk) ==
+  (parseOk && !targetIsOpaque && formValid)
+
+// 5. ExpectInt strictly rejects every non-int tag (float, string, bool, unit, list, record, other).
+pub let prop_int_rejects_non_int = (actual: jsonValueTag): bool =>
+  baseFormMatches(ExpectInt, actual) == (actual == TagInt)
+
+// 6. ExpectString strictly rejects every non-string tag.
+pub let prop_string_rejects_non_string = (actual: jsonValueTag): bool =>
+  baseFormMatches(ExpectString, actual) == (actual == TagString)
+
+// 7. ExpectBool strictly rejects every non-bool tag.
+pub let prop_bool_rejects_non_bool = (actual: jsonValueTag): bool =>
+  baseFormMatches(ExpectBool, actual) == (actual == TagBool)
+
+// 8. ExpectFloat accepts ONLY numeric JSON values (TagFloat or TagInt).
+pub let prop_float_accepts_only_numeric = (actual: jsonValueTag): bool =>
+  baseFormMatches(ExpectFloat, actual) == (actual == TagFloat || actual == TagInt)
+
+// 9. Missing own-property field is ALWAYS rejected as FieldMissing, even if value check flag were true.
+pub let prop_missing_record_field_always_rejected = (fieldFormValid: bool): bool =>
+  checkRecordField(false, fieldFormValid) == FieldMissing
+
+// 10. Strict record decoding rejects missing/mismatched fields and any extra fields.
+pub let prop_strict_record_rejects_extra_and_invalid = (
+  allRequiredValid: bool,
+  extraFieldCount: int,
+): bool =>
+  if !allRequiredValid || extraFieldCount > 0 {
+    checkRecordShape(allRequiredValid, extraFieldCount, false) != DecodeOk
+  } else {
+    checkRecordShape(allRequiredValid, extraFieldCount, false) == DecodeOk
+  }

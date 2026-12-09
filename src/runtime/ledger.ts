@@ -9,6 +9,9 @@ import { advance, captureValue, resume, resumeThrough, runPure, runPureArgs, sta
 import { sha256 } from "./sha256.ts";
 import { equal, eventKey, show, text, unit, variant, type Json, type Value } from "./value.ts";
 import {
+  canCompactOccurrence,
+} from "./generated/stream_core.ts";
+import {
   None as CoreNone,
   Some as CoreSome,
   ReplyAnswered,
@@ -293,10 +296,11 @@ export function arrivedOccurrences(
   return arrived;
 }
 
-function isCompactableOccurrence(occurrence: Ledger["occurrences"][number] & { outsideEventId?: string }): boolean {
-  if (occurrence.outsideEventId !== undefined) return false;
-  if (occurrence.key.includes('"name":"Holds.members"') || occurrence.key.includes('"name":"notes"')) return false;
-  return true;
+function isProtectedOccurrence(occurrence: Ledger["occurrences"][number] & { outsideEventId?: string }): { isHoldsOrNotes: boolean; isOutside: boolean } {
+  return {
+    isHoldsOrNotes: occurrence.key.includes('"name":"Holds.members"') || occurrence.key.includes('"name":"notes"'),
+    isOutside: occurrence.outsideEventId !== undefined,
+  };
 }
 
 /**
@@ -313,9 +317,10 @@ export function compactConsumedOccurrences(
   let dropCount = 0;
   while (dropCount < ledger.occurrences.length) {
     const occurrence = ledger.occurrences[dropCount]!;
-    if (!isCompactableOccurrence(occurrence)) break;
     const minCursor = reachedStreamCursors.get(occurrence.key);
-    if (minCursor === undefined || base + dropCount >= minCursor) break;
+    if (minCursor === undefined) break;
+    const { isHoldsOrNotes, isOutside } = isProtectedOccurrence(occurrence);
+    if (!canCompactOccurrence(base + dropCount, minCursor, isHoldsOrNotes, isOutside)) break;
     dropCount += 1;
   }
   if (dropCount > 0) {

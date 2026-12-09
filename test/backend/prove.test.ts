@@ -9,6 +9,9 @@ const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const ledgerCoreSource = readFileSync(new URL("../../core/ledger.norn", import.meta.url), "utf8");
 const envCoreSource = readFileSync(new URL("../../core/env.norn", import.meta.url), "utf8");
 const fiberCoreSource = readFileSync(new URL("../../core/fiber.norn", import.meta.url), "utf8");
+const decodeCoreSource = readFileSync(new URL("../../core/decode.norn", import.meta.url), "utf8");
+const streamCoreSource = readFileSync(new URL("../../core/stream.norn", import.meta.url), "utf8");
+const checkCoreSource = readFileSync(new URL("../../core/check.norn", import.meta.url), "utf8");
 const policiesSource = readFileSync(new URL("../../core/policies.norn", import.meta.url), "utf8");
 
 function hasZ3(): boolean {
@@ -159,12 +162,17 @@ test("CLI `norn prove` verifies core/ledger.norn in text and JSON modes", { skip
   assert.equal(parsed.results.length, 13);
 });
 
-test("Z3 proves all 8 core/env.norn, 10 core/fiber.norn, and 6 core/policies.norn invariants universally", { skip: !z3Available && !process.env.CI }, () => {
+test("Z3 proves all 77 invariants across all 7 core/*.norn modules universally", { skip: !z3Available && !process.env.CI }, () => {
   const suites: { name: string; source: string; expectedCount: number }[] = [
+    { name: "core/ledger.norn", source: ledgerCoreSource, expectedCount: 13 },
     { name: "core/env.norn", source: envCoreSource, expectedCount: 8 },
     { name: "core/fiber.norn", source: fiberCoreSource, expectedCount: 10 },
-    { name: "core/policies.norn", source: policiesSource, expectedCount: 6 },
+    { name: "core/decode.norn", source: decodeCoreSource, expectedCount: 10 },
+    { name: "core/stream.norn", source: streamCoreSource, expectedCount: 10 },
+    { name: "core/check.norn", source: checkCoreSource, expectedCount: 12 },
+    { name: "core/policies.norn", source: policiesSource, expectedCount: 14 },
   ];
+  let total = 0;
   for (const s of suites) {
     const res = proveSource(s.source);
     assert.equal(res.ok, true, `SMT compile failed for ${s.name}`);
@@ -175,12 +183,29 @@ test("Z3 proves all 8 core/env.norn, 10 core/fiber.norn, and 6 core/policies.nor
         "proved",
         `${s.name}:${r.name} expected proved, got ${r.verdict}${r.counterexample ? `\n${r.counterexample}` : ""}${r.detail ? `\n${r.detail}` : ""}`,
       );
+      total++;
     }
     assert.equal(res.allProved, true, `Not all proved in ${s.name}`);
   }
+  assert.equal(total, 77);
 });
 
-test("Z3 refutes mutated env, fiber, and real Admission policy bugs with counterexamples", { skip: !z3Available && !process.env.CI }, () => {
+test("CLI `norn prove core` verifies the entire core/ directory in one command (77/77 proved)", { skip: !z3Available && !process.env.CI }, () => {
+  const cliPath = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
+  const jsonRun = spawnSync(process.execPath, [cliPath, "prove", "--json", "core"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.equal(jsonRun.status, 0, jsonRun.stderr || jsonRun.stdout);
+  const parsed = JSON.parse(jsonRun.stdout) as {
+    allProved: boolean;
+    summary: { files: number; total: number; proved: number; refuted: number; unknown: number };
+  };
+  assert.equal(parsed.allProved, true);
+  assert.deepEqual(parsed.summary, { files: 7, total: 77, proved: 77, refuted: 0, unknown: 0 });
+});
+
+test("Z3 refutes mutated env, fiber, decode, stream, check, and policy bugs with counterexamples", { skip: !z3Available && !process.env.CI }, () => {
   // 1. Mutate core/env.norn so sub-machine overwrites caller-owned env (< parentNext).
   const badEnv = envCoreSource.replace(`if envIndex >= parentNext {`, `if envIndex >= 0 {`);
   const envRes = proveSource(badEnv, { only: ["prop_submachine_never_overwrites_caller"] });
@@ -196,10 +221,33 @@ test("Z3 refutes mutated env, fiber, and real Admission policy bugs with counter
   assert.equal(fiberRes.ok, true);
   assert.equal(fiberRes.results[0]!.verdict, "refuted");
 
-  // 3. Mutate core/policies.norn so @Daniel accidentally gets auto-Allow on prod-* secrets.
+  // 3. Mutate core/decode.norn so JSON.decode ignores formValid (reproducing the historical bug).
+  const badDecode = decodeCoreSource.replace(`else if !formValid {`, `else if false {`);
+  const decodeRes = proveSource(badDecode, { only: ["prop_form_mismatch_never_returns_ok"] });
+  assert.equal(decodeRes.ok, true);
+  assert.equal(decodeRes.results[0]!.verdict, "refuted");
+
+  // 4. Mutate core/stream.norn so draining accidentally allows a new burst round.
+  const badStream = streamCoreSource.replace(`if isDraining || pendingEnd <= pendingStart {`, `if pendingEnd <= pendingStart {`);
+  const streamRes = proveSource(badStream, { only: ["prop_draining_never_dispatches_work"] });
+  assert.equal(streamRes.ok, true);
+  assert.equal(streamRes.results[0]!.verdict, "refuted");
+
+  // 5. Mutate core/check.norn so opening 2 colliding libraries resolves instead of colliding.
+  const badCheck = checkCoreSource.replace(`else if openMatchCount > 1 {\n    OpenAmbiguousCollision`, `else if openMatchCount > 1 {\n    ResolvedUniqueOpen`);
+  const checkRes = proveSource(badCheck, { only: ["prop_open_collision_never_silently_shadows"] });
+  assert.equal(checkRes.ok, true);
+  assert.equal(checkRes.results[0]!.verdict, "refuted");
+
+  // 6. Mutate core/policies.norn so @Daniel gets auto-Allow on prod-* secrets, and perform skips consumed check.
   const badPolicy = policiesSource.replace(`if req.owner == "@Daniel" {\n      AlsoAsk(@Daniel)`, `if req.owner == "@Daniel" {\n      Allow`);
   const policyRes = proveSource(badPolicy, { only: ["prop_prod_secret_never_auto_allowed"] });
   assert.equal(policyRes.ok, true);
   assert.equal(policyRes.results[0]!.verdict, "refuted");
   assert.match(policyRes.results[0]!.counterexample ?? "", /prod-/);
+
+  const badPerform = policiesSource.replace(`else if token.consumed {`, `else if false {`);
+  const performRes = proveSource(badPerform, { only: ["prop_perform_at_most_once"] });
+  assert.equal(performRes.ok, true);
+  assert.equal(performRes.results[0]!.verdict, "refuted");
 });

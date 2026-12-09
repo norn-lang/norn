@@ -21,10 +21,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npx tsc --noEmit -p tsconfig.browser.json
-      - run: npm run norn -- check core/ledger.norn core/env.norn core/fiber.norn core/policies.norn
-      - run: npm run norn -- prove core/ledger.norn
-      - run: npm run norn -- prove core/env.norn
-      - run: npm run norn -- prove core/fiber.norn
-      - run: npm run norn -- prove core/policies.norn
+      - run: npm run norn -- check core/
+      - run: npm run prove
       - run: npm test
       - run: npm run playground:build
