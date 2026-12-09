@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "initial": {
+    "at": 0,
+    "status": "waiting"
+  },
+  "scenarios": [
+    {
+      "name": "the delayed fiber returns a closure",
+      "steps": [
+        {
+          "at": 60000,
+          "status": "completed",
+          "result": {
+            "type": "string",
+            "value": "left:right"
+          }
+        }
+      ]
+    }
+  ]
+}

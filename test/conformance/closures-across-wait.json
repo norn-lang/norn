@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "initial": {
+    "at": 0,
+    "status": "waiting",
+    "said": [
+      {
+        "to": "@codex",
+        "text": "10"
+      }
+    ]
+  },
+  "scenarios": [
+    {
+      "name": "captures survive a timer without repeating the notification",
+      "steps": [
+        {
+          "at": 60000,
+          "status": "completed",
+          "result": {
+            "type": "int",
+            "value": "17"
+          }
+        }
+      ]
+    }
+  ]
+}

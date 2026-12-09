@@ -1,0 +1,5 @@
+let make = n => x => x + n
+let add = [2, 5]->List.map(make)->List.fold(make(0), (acc, fn) => x => fn(acc(x)))
+say(@codex, show(add(3)))
+after(1m)->wait
+switch Some(add(10)) { | Some(value) => value | None => 0 }
