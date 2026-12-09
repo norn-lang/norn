@@ -1,0 +1,9 @@
+let prefix = "left"
+let branch = spawn(() => {
+  after(1m)->wait
+  let captured = prefix ++ ":"
+  suffix => captured ++ suffix
+})
+let suffix = "right"
+let answer = branch->wait?
+answer(suffix)

@@ -1,0 +1,326 @@
+{
+  "version": 1,
+  "manifests": [
+    {
+      "app": "x",
+      "events": [],
+      "actions": [
+        {
+          "name": "get",
+          "effect": "read",
+          "input": [
+            {
+              "name": "account",
+              "type": "string"
+            },
+            {
+              "name": "text",
+              "type": "string"
+            }
+          ],
+          "output": [
+            {
+              "name": "id",
+              "type": "string"
+            },
+            {
+              "name": "url",
+              "type": "string"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "initial": {
+    "at": 0,
+    "status": "waiting",
+    "opened": [
+      {
+        "as": "first",
+        "verb": "read",
+        "holder": "app:x",
+        "action": "get",
+        "input": {
+          "type": "record",
+          "fields": {
+            "account": {
+              "type": "string",
+              "value": "test"
+            },
+            "text": {
+              "type": "string",
+              "value": "first"
+            }
+          }
+        }
+      },
+      {
+        "as": "second",
+        "verb": "read",
+        "holder": "app:x",
+        "action": "get",
+        "input": {
+          "type": "record",
+          "fields": {
+            "account": {
+              "type": "string",
+              "value": "test"
+            },
+            "text": {
+              "type": "string",
+              "value": "second"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "replies": {
+    "first": {
+      "tag": "Answered",
+      "value": {
+        "type": "record",
+        "fields": {
+          "id": {
+            "type": "string",
+            "value": "1"
+          },
+          "url": {
+            "type": "string",
+            "value": "https://x.com/i/status/1"
+          }
+        }
+      }
+    },
+    "answered": {
+      "tag": "Answered",
+      "value": {
+        "type": "record",
+        "fields": {
+          "id": {
+            "type": "string",
+            "value": "2"
+          },
+          "url": {
+            "type": "string",
+            "value": "https://x.com/i/status/2"
+          }
+        }
+      }
+    },
+    "broken": {
+      "tag": "Broke",
+      "reason": "bad upstream"
+    },
+    "refused": {
+      "tag": "Refused",
+      "reason": "denied"
+    },
+    "revoked": {
+      "tag": "Revoked"
+    }
+  },
+  "scenarios": [
+    {
+      "name": "answered, first reply arrives first",
+      "steps": [
+        {
+          "at": 1,
+          "status": "waiting",
+          "answer": {
+            "request": "first",
+            "reply": "first"
+          }
+        },
+        {
+          "at": 2,
+          "status": "completed",
+          "answer": {
+            "request": "second",
+            "reply": "answered"
+          },
+          "result": {
+            "type": "string",
+            "value": "1:1;1:2;https://x.com/i/status/2"
+          }
+        }
+      ]
+    },
+    {
+      "name": "answered, second reply arrives first",
+      "steps": [
+        {
+          "at": 1,
+          "status": "waiting",
+          "answer": {
+            "request": "second",
+            "reply": "answered"
+          }
+        },
+        {
+          "at": 2,
+          "status": "completed",
+          "answer": {
+            "request": "first",
+            "reply": "first"
+          },
+          "result": {
+            "type": "string",
+            "value": "1:1;1:2;https://x.com/i/status/2"
+          }
+        }
+      ]
+    },
+    {
+      "name": "broken, first reply arrives first",
+      "steps": [
+        {
+          "at": 1,
+          "status": "waiting",
+          "answer": {
+            "request": "first",
+            "reply": "first"
+          }
+        },
+        {
+          "at": 2,
+          "status": "completed",
+          "answer": {
+            "request": "second",
+            "reply": "broken"
+          },
+          "result": {
+            "type": "string",
+            "value": "broke: bad upstream"
+          }
+        }
+      ]
+    },
+    {
+      "name": "broken, second reply arrives first",
+      "steps": [
+        {
+          "at": 1,
+          "status": "waiting",
+          "answer": {
+            "request": "second",
+            "reply": "broken"
+          }
+        },
+        {
+          "at": 2,
+          "status": "completed",
+          "answer": {
+            "request": "first",
+            "reply": "first"
+          },
+          "result": {
+            "type": "string",
+            "value": "broke: bad upstream"
+          }
+        }
+      ]
+    },
+    {
+      "name": "refused, first reply arrives first",
+      "steps": [
+        {
+          "at": 1,
+          "status": "waiting",
+          "answer": {
+            "request": "first",
+            "reply": "first"
+          }
+        },
+        {
+          "at": 2,
+          "status": "completed",
+          "answer": {
+            "request": "second",
+            "reply": "refused"
+          },
+          "result": {
+            "type": "string",
+            "value": "refused: denied"
+          }
+        }
+      ]
+    },
+    {
+      "name": "refused, second reply arrives first",
+      "steps": [
+        {
+          "at": 1,
+          "status": "waiting",
+          "answer": {
+            "request": "second",
+            "reply": "refused"
+          }
+        },
+        {
+          "at": 2,
+          "status": "completed",
+          "answer": {
+            "request": "first",
+            "reply": "first"
+          },
+          "result": {
+            "type": "string",
+            "value": "refused: denied"
+          }
+        }
+      ]
+    },
+    {
+      "name": "revoked, first reply arrives first",
+      "steps": [
+        {
+          "at": 1,
+          "status": "waiting",
+          "answer": {
+            "request": "first",
+            "reply": "first"
+          }
+        },
+        {
+          "at": 2,
+          "status": "completed",
+          "answer": {
+            "request": "second",
+            "reply": "revoked"
+          },
+          "result": {
+            "type": "string",
+            "value": "revoked"
+          }
+        }
+      ]
+    },
+    {
+      "name": "revoked, second reply arrives first",
+      "steps": [
+        {
+          "at": 1,
+          "status": "waiting",
+          "answer": {
+            "request": "second",
+            "reply": "revoked"
+          }
+        },
+        {
+          "at": 2,
+          "status": "completed",
+          "answer": {
+            "request": "first",
+            "reply": "first"
+          },
+          "result": {
+            "type": "string",
+            "value": "revoked"
+          }
+        }
+      ]
+    }
+  ]
+}

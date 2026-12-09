@@ -1,0 +1,20 @@
+type post = {account: string, text: string}
+type posted = {id: string, url: string}
+let readAction: Actions.action<post, posted> = Actions.action("x", "get")
+let first = Actions.read(readAction, {account: "test", text: "first"})
+let second = Actions.read(readAction, {account: "test", text: "second"})
+let collect = () => {
+  let one = first->wait?
+  let two = second->wait?
+  let decorate = id => one.id ++ ":" ++ id
+  let rows = [one.id, two.id, ""]->List.filter(id => id != "")->List.map(decorate)
+  let joined = rows->List.fold("", (acc, row) => acc ++ row ++ ";")
+  Answered(joined ++ two.url)
+}
+switch collect() {
+| Answered(value) => value
+| Broke(why) => "broke: " ++ why
+| Refused(why) => "refused: " ++ why
+| Revoked => "revoked"
+| other => fail(other)
+}

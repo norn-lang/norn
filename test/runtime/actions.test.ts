@@ -17,10 +17,6 @@ const MANIFESTS: ConnectorManifest[] = [{
     name: "post",
     input: [{ name: "account", type: "string" }, { name: "text", type: "string" }, { name: "video", type: "string", required: false }],
     output: [{ name: "id", type: "string" }, { name: "url", type: "string" }],
-  }, {
-    name: "get", effect: "read",
-    input: [{ name: "account", type: "string" }, { name: "text", type: "string" }],
-    output: [{ name: "id", type: "string" }, { name: "url", type: "string" }],
   }],
 }];
 
@@ -254,53 +250,4 @@ every(30m)->forEach(_ => switch Actions.read(q, {target: "db", text: "SELECT 1"}
   settle(ledger, again!.id, appHolder("cloudflare"), { tag: "Answered", value: bad }, 60 * 60_000 + 1);
   evaluate(code, ledger, 60 * 60_000 + 2);
   assert.deepEqual(open(ledger).map(r => [r.verb, r.text]), [["run", "fix it"]]);
-});
-
-test("concurrent reads resume from JSON in reply order and preserve the caller of pure callbacks", () => {
-  const { code } = build(`
-type post = {account: string, text: string}
-type posted = {id: string, url: string}
-let readAction: Actions.action<post, posted> = Actions.action("x", "get")
-let first = Actions.read(readAction, {account: "test", text: "first"})
-let second = Actions.read(readAction, {account: "test", text: "second"})
-let collect = () => {
-  let one = first->wait?
-  let two = second->wait?
-  let decorate = id => one.id ++ ":" ++ id
-  let rows = [one.id, two.id, ""]->List.filter(id => id != "")->List.map(decorate)
-  let joined = rows->List.fold("", (acc, row) => acc ++ row ++ ";")
-  Answered(joined ++ two.url)
-}
-switch collect() {
-| Answered(value) => value
-| Broke(why) => "broke: " ++ why
-| Refused(why) => "refused: " ++ why
-| Revoked => "revoked"
-| other => fail(other)
-}`);
-  const scenarios = [
-    [undefined, "1:1;1:2;https://x.com/i/status/2"],
-    [{ tag: "Broke", reason: "bad upstream" }, "broke: bad upstream"],
-    [{ tag: "Refused", reason: "denied" }, "refused: denied"],
-    [{ tag: "Revoked" }, "revoked"],
-  ] as const;
-  for (const [failure, expected] of scenarios) {
-    for (const order of [[0, 1], [1, 0]]) {
-      let ledger = emptyLedger(0, { identityScheme: 3 });
-      let pass = evaluate(code, ledger, 0);
-      const reads = pass.opened.map(request => request.id);
-      assert.equal(reads.length, 2);
-      const replies = [{ tag: "Answered", value: posted("1") }, failure ?? { tag: "Answered", value: posted("2") }] as const;
-      for (const [step, index] of order.entries()) {
-        ledger = JSON.parse(JSON.stringify(ledger)) as Ledger;
-        assert.equal(settle(ledger, reads[index], appHolder("x"), replies[index], step + 1), true);
-        pass = evaluate(code, ledger, step + 1);
-        assert.deepEqual(pass.opened, []);
-        if (step === 0) assert.equal(pass.status, "waiting");
-      }
-      assert.equal(pass.status, "completed", pass.error ?? "");
-      assert.deepEqual(pass.result, text(expected));
-      assert.deepEqual(open(ledger), []);
-    }
-  }
 });
