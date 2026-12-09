@@ -16,7 +16,11 @@ export type SmtType =
   | { kind: "unit" }
   | { kind: "option"; inner: SmtType }
   | { kind: "result"; ok: SmtType; err: SmtType }
+  | { kind: "reply"; inner: SmtType }
+  | { kind: "list"; inner: SmtType }
+  | { kind: "tuple"; elements: SmtType[] }
   | { kind: "yesNo" }
+  | { kind: "admission" }
   | { kind: "named"; name: string };
 
 interface VariantCtorInfo {
@@ -84,8 +88,16 @@ export function formatSmtType(t: SmtType): string {
     case "string": return "String";
     case "unit": return "Unit";
     case "yesNo": return "YesNo";
+    case "admission": return "AdmissionDecision";
     case "option": return `(Option ${formatSmtType(t.inner)})`;
     case "result": return `(Result ${formatSmtType(t.ok)} ${formatSmtType(t.err)})`;
+    case "reply": return `(Reply ${formatSmtType(t.inner)})`;
+    case "list": return `(Seq ${formatSmtType(t.inner)})`;
+    case "tuple": {
+      if (t.elements.length === 2) return `(Tuple2 ${formatSmtType(t.elements[0]!)} ${formatSmtType(t.elements[1]!)})`;
+      if (t.elements.length === 3) return `(Tuple3 ${formatSmtType(t.elements[0]!)} ${formatSmtType(t.elements[1]!)} ${formatSmtType(t.elements[2]!)})`;
+      throw new Error(`SMT backend supports 2- and 3-tuples, found ${t.elements.length}-tuple`);
+    }
     case "named": return smtIdent(t.name);
   }
 }
@@ -100,8 +112,12 @@ const SMT_RESERVED = new Set([
   "assert", "check-sat", "declare-const", "declare-datatype", "declare-datatypes",
   "declare-fun", "define-fun", "define-fun-rec", "exists", "forall", "get-model",
   "ite", "let", "match", "not", "and", "or", "true", "false", "as", "par",
-  "Int", "Bool", "String", "Real", "Option", "Result", "Unit", "YesNo",
-  "None", "Some", "Ok", "Error", "Yes", "No", "val", "ok_val", "err_val",
+  "Int", "Bool", "String", "Real", "Seq", "Option", "Result", "Reply", "Unit", "YesNo",
+  "AdmissionDecision", "Tuple2", "Tuple3",
+  "None", "Some", "Ok", "Error", "Yes", "No", "Allow", "Deny", "AlsoAsk",
+  "Answered", "Refused", "Broke", "NoReply", "Cancelled", "Revoked",
+  "val", "ok_val", "err_val", "reply_val", "reply_refused", "reply_broke",
+  "ad_deny", "ad_ask", "t2_0", "t2_1", "t3_0", "t3_1", "t3_2",
   "set-logic", "set-option", "push", "pop", "exit", "select", "store", "mod", "div", "abs",
 ]);
 
@@ -146,6 +162,27 @@ class SmtCompiler {
 
   compile(program: A.Program, options: SmtCompileOptions): { preamble: string; properties: SmtPropertyQuery[] } {
     const isProperty = options.isProperty ?? ((name: string) => name.startsWith("prop_"));
+
+    // 0. Register built-in capability record types (Admission.work, Admission.request).
+    this.types.set("Admission_work", {
+      name: "Admission_work",
+      kind: "record",
+      fields: [
+        { name: "program", type: { kind: "string" } },
+        { name: "digest", type: { kind: "string" } },
+      ],
+    });
+    this.types.set("Admission_request", {
+      name: "Admission_request",
+      kind: "record",
+      fields: [
+        { name: "what", type: { kind: "string" } },
+        { name: "target", type: { kind: "string" } },
+        { name: "place", type: { kind: "string" } },
+        { name: "owner", type: { kind: "string" } },
+        { name: "work", type: { kind: "option", inner: { kind: "named", name: "Admission_work" } } },
+      ],
+    });
 
     // 1. Collect type aliases first.
     for (const item of program.body) {
@@ -211,6 +248,12 @@ class SmtCompiler {
       "(declare-datatype YesNo ((Yes) (No)))",
       "(declare-datatype Option (par (T) ((None) (Some (val T)))))",
       "(declare-datatype Result (par (T E) ((Ok (ok_val T)) (Error (err_val E)))))",
+      "(declare-datatype Reply (par (T) ((Answered (reply_val T)) (Refused (reply_refused String)) (Broke (reply_broke String)) (NoReply) (Cancelled) (Revoked))))",
+      "(declare-datatype AdmissionDecision ((Allow) (Deny (ad_deny String)) (AlsoAsk (ad_ask String))))",
+      "(declare-datatype Admission_work ((mk_Admission_work (Admission_work__program String) (Admission_work__digest String))))",
+      "(declare-datatype Admission_request ((mk_Admission_request (Admission_request__what String) (Admission_request__target String) (Admission_request__place String) (Admission_request__owner String) (Admission_request__work (Option Admission_work)))))",
+      "(declare-datatype Tuple2 (par (A B) ((mk_Tuple2 (t2_0 A) (t2_1 B)))))",
+      "(declare-datatype Tuple3 (par (A B C) ((mk_Tuple3 (t3_0 A) (t3_1 B) (t3_2 C)))))",
     ];
 
     for (const name of declOrder) {
@@ -304,17 +347,31 @@ class SmtCompiler {
   }
 
   private resolveTypeExpr(expr: A.TypeExpression): SmtType {
+    if (expr.kind === "TupleType") {
+      return { kind: "tuple", elements: expr.elements.map((e) => this.resolveTypeExpr(e)) };
+    }
     if (expr.kind !== "TypeName") {
       throw new Error(`Unsupported type expression '${expr.kind}' in SMT backend`);
     }
     if (expr.name === "int") return { kind: "int" };
     if (expr.name === "bool") return { kind: "bool" };
-    if (expr.name === "string") return { kind: "string" };
+    if (expr.name === "string" || expr.name === "participant") return { kind: "string" };
     if (expr.name === "unit") return { kind: "unit" };
     if (expr.name === "yesNo") return { kind: "yesNo" };
+    if (expr.name === "admission") return { kind: "admission" };
+    if (expr.name === "Admission.work") return { kind: "named", name: "Admission_work" };
+    if (expr.name === "Admission.request") return { kind: "named", name: "Admission_request" };
     if (expr.name === "option") {
       if (expr.args.length !== 1) throw new Error("option expects 1 type argument");
       return { kind: "option", inner: this.resolveTypeExpr(expr.args[0]!) };
+    }
+    if (expr.name === "list") {
+      if (expr.args.length !== 1) throw new Error("list expects 1 type argument");
+      return { kind: "list", inner: this.resolveTypeExpr(expr.args[0]!) };
+    }
+    if (expr.name === "reply") {
+      if (expr.args.length !== 1) throw new Error("reply expects 1 type argument");
+      return { kind: "reply", inner: this.resolveTypeExpr(expr.args[0]!) };
     }
     if (expr.name === "result") {
       if (expr.args.length !== 2) throw new Error("result expects 2 type arguments");
@@ -334,7 +391,23 @@ class SmtCompiler {
       case "IntLiteral": return { kind: "int" };
       case "BoolLiteral": return { kind: "bool" };
       case "StringLiteral": return { kind: "string" };
+      case "ParticipantLiteral": return { kind: "string" };
       case "UnitLiteral": return { kind: "unit" };
+      case "TupleLiteral":
+        return {
+          kind: "tuple",
+          elements: expr.elements.map((el, i) =>
+            this.inferType(el, env, locals, expected?.kind === "tuple" ? expected.elements[i] : undefined),
+          ),
+        };
+      case "ListLiteral": {
+        if (expected?.kind === "list") return expected;
+        if (expr.elements.length > 0) {
+          return { kind: "list", inner: this.inferType(expr.elements[0]!, env, locals) };
+        }
+        if (expr.rest !== null) return this.inferType(expr.rest, env, locals);
+        throw new Error("Cannot infer element type of empty list `[]` without context");
+      }
       case "Identifier": {
         const t = env.get(expr.name);
         if (t !== undefined) return t;
@@ -356,6 +429,15 @@ class SmtCompiler {
           throw new Error(`Cannot infer full result type for ${expr.name} without context`);
         }
         if (expr.name === "Yes" || expr.name === "No") return { kind: "yesNo" };
+        if (expr.name === "Allow" || expr.name === "Deny" || expr.name === "AlsoAsk") return { kind: "admission" };
+        if (expr.name === "Answered") {
+          const innerExpected = expected?.kind === "reply" ? expected.inner : undefined;
+          return { kind: "reply", inner: this.inferType(expr.args[0]!, env, locals, innerExpected) };
+        }
+        if (["Refused", "Broke", "NoReply", "Cancelled", "Revoked"].includes(expr.name)) {
+          if (expected?.kind === "reply") return expected;
+          throw new Error(`Cannot infer reply type for ${expr.name} without context`);
+        }
         const info = this.ctors.get(expr.name);
         if (info !== undefined) return { kind: "named", name: info.typeName };
         throw new Error(`Unknown constructor '${expr.name}'`);
@@ -394,6 +476,21 @@ class SmtCompiler {
           }
           const info = this.ctors.get(expr.callee.name);
           if (info !== undefined) return { kind: "named", name: info.typeName };
+        }
+        if (expr.callee.kind === "QualifiedIdentifier") {
+          const key = `${expr.callee.module}.${expr.callee.name}`;
+          if (key === "String.length" || key === "List.length") return { kind: "int" };
+          if (["String.startsWith", "String.endsWith", "String.includes", "List.includes", "Option.isSome", "Option.isNone"].includes(key)) {
+            return { kind: "bool" };
+          }
+          if (key === "List.concat") {
+            const a0 = expr.args[0];
+            if (a0 && a0.kind !== "LabelledArg") return this.inferType(a0, env, locals, expected);
+          }
+          if (key === "Option.withDefault") {
+            const a1 = expr.args[1];
+            if (a1 && a1.kind !== "LabelledArg") return this.inferType(a1, env, locals, expected);
+          }
         }
         if (expr.callee.kind === "Identifier") {
           const local = locals.get(expr.callee.name);
@@ -491,6 +588,21 @@ class SmtCompiler {
           if (pattern.args[0]) this.bindPatternTypes(pattern.args[0], pattern.name === "Ok" ? type.ok : type.err, env);
           return;
         }
+        if (pattern.name === "Yes" || pattern.name === "No" || pattern.name === "Allow") return;
+        if (pattern.name === "Deny" || pattern.name === "AlsoAsk") {
+          if (pattern.args[0]) this.bindPatternTypes(pattern.args[0], { kind: "string" }, env);
+          return;
+        }
+        if (pattern.name === "Answered") {
+          if (type.kind !== "reply") throw new Error("Answered pattern against non-reply type");
+          if (pattern.args[0]) this.bindPatternTypes(pattern.args[0], type.inner, env);
+          return;
+        }
+        if (pattern.name === "Refused" || pattern.name === "Broke") {
+          if (pattern.args[0]) this.bindPatternTypes(pattern.args[0], { kind: "string" }, env);
+          return;
+        }
+        if (pattern.name === "NoReply" || pattern.name === "Cancelled" || pattern.name === "Revoked") return;
         const ctor = this.ctors.get(pattern.name);
         if (!ctor) throw new Error(`Unknown constructor pattern '${pattern.name}'`);
         for (let i = 0; i < pattern.args.length; i++) {
@@ -509,6 +621,13 @@ class SmtCompiler {
         }
         return;
       }
+      case "TuplePattern": {
+        if (type.kind !== "tuple") throw new Error("Tuple pattern against non-tuple type");
+        for (let i = 0; i < pattern.elements.length; i++) {
+          this.bindPatternTypes(pattern.elements[i]!, type.elements[i]!, env);
+        }
+        return;
+      }
       case "OrPattern":
         return;
       default:
@@ -524,8 +643,29 @@ class SmtCompiler {
         return expr.value ? "true" : "false";
       case "StringLiteral":
         return escapeSmtString(expr.value);
+      case "ParticipantLiteral": {
+        const text = `@${expr.name}${expr.instance !== null ? `:${expr.instance}` : ""}`;
+        return escapeSmtString(text);
+      }
       case "UnitLiteral":
         return "mk_Unit";
+      case "TupleLiteral": {
+        const t = this.inferType(expr, env, locals, expected);
+        if (t.kind !== "tuple") throw new Error("Expected tuple type");
+        const ctor = t.elements.length === 2 ? "mk_Tuple2" : "mk_Tuple3";
+        const parts = expr.elements.map((el, i) => this.emitExpr(el, env, locals, t.elements[i]));
+        return `(${ctor} ${parts.join(" ")})`;
+      }
+      case "ListLiteral": {
+        const t = this.inferType(expr, env, locals, expected);
+        if (t.kind !== "list") throw new Error("Expected list type");
+        const seqSort = formatSmtType(t);
+        const pieces = expr.elements.map((el) => `(seq.unit ${this.emitExpr(el, env, locals, t.inner)})`);
+        if (expr.rest !== null) pieces.push(this.emitExpr(expr.rest, env, locals, t));
+        if (pieces.length === 0) return `(as seq.empty ${seqSort})`;
+        if (pieces.length === 1) return pieces[0]!;
+        return `(seq.++ ${pieces.join(" ")})`;
+      }
       case "Identifier":
         return smtIdent(expr.name);
       case "Constructor": {
@@ -549,6 +689,21 @@ class SmtCompiler {
           return `((as ${expr.name} ${formatSmtType(expected)}) ${this.emitExpr(arg0, env, locals, innerType)})`;
         }
         if (expr.name === "Yes" || expr.name === "No") return expr.name;
+        if (expr.name === "Allow") return "Allow";
+        if (expr.name === "Deny") return `(Deny ${this.emitExpr(expr.args[0]!, env, locals, { kind: "string" })})`;
+        if (expr.name === "AlsoAsk") return `(AlsoAsk ${this.emitExpr(expr.args[0]!, env, locals, { kind: "string" })})`;
+        if (expr.name === "Answered") {
+          const innerExpected = expected?.kind === "reply" ? expected.inner : undefined;
+          return `(Answered ${this.emitExpr(expr.args[0]!, env, locals, innerExpected)})`;
+        }
+        if (expr.name === "Refused" || expr.name === "Broke") {
+          if (expected?.kind !== "reply") throw new Error(`${expr.name} requires reply expected type`);
+          return `((as ${expr.name} ${formatSmtType(expected)}) ${this.emitExpr(expr.args[0]!, env, locals, { kind: "string" })})`;
+        }
+        if (expr.name === "NoReply" || expr.name === "Cancelled" || expr.name === "Revoked") {
+          if (expected?.kind !== "reply") throw new Error(`${expr.name} requires reply expected type`);
+          return `(as ${expr.name} ${formatSmtType(expected)})`;
+        }
         const ctor = this.ctors.get(expr.name);
         if (!ctor) throw new Error(`Unknown constructor '${expr.name}'`);
         if (expr.args.length === 0) return smtIdent(ctor.name);
@@ -619,6 +774,51 @@ class SmtCompiler {
             return this.emitExpr(arg, env, locals, ctor.args[idx]);
           });
           return `(${smtIdent(ctor.name)} ${argSmts.join(" ")})`;
+        }
+        if (expr.callee.kind === "QualifiedIdentifier") {
+          const key = `${expr.callee.module}.${expr.callee.name}`;
+          const posArgs = expr.args.map((a) => {
+            if (a.kind === "LabelledArg") throw new Error(`Builtin '${key}' does not accept labelled arguments in SMT backend`);
+            return a;
+          });
+          if (key === "String.length") return `(str.len ${this.emitExpr(posArgs[0]!, env, locals, { kind: "string" })})`;
+          if (key === "String.startsWith") {
+            return `(str.prefixof ${this.emitExpr(posArgs[1]!, env, locals, { kind: "string" })} ${this.emitExpr(posArgs[0]!, env, locals, { kind: "string" })})`;
+          }
+          if (key === "String.endsWith") {
+            return `(str.suffixof ${this.emitExpr(posArgs[1]!, env, locals, { kind: "string" })} ${this.emitExpr(posArgs[0]!, env, locals, { kind: "string" })})`;
+          }
+          if (key === "String.includes") {
+            return `(str.contains ${this.emitExpr(posArgs[0]!, env, locals, { kind: "string" })} ${this.emitExpr(posArgs[1]!, env, locals, { kind: "string" })})`;
+          }
+          if (key === "List.length") {
+            const listType = this.inferType(posArgs[0]!, env, locals);
+            return `(seq.len ${this.emitExpr(posArgs[0]!, env, locals, listType)})`;
+          }
+          if (key === "List.includes") {
+            const listType = this.inferType(posArgs[0]!, env, locals);
+            if (listType.kind !== "list") throw new Error("List.includes expects list");
+            return `(seq.contains ${this.emitExpr(posArgs[0]!, env, locals, listType)} (seq.unit ${this.emitExpr(posArgs[1]!, env, locals, listType.inner)}))`;
+          }
+          if (key === "List.concat") {
+            const listType = this.inferType(posArgs[0]!, env, locals, expected);
+            return `(seq.++ ${this.emitExpr(posArgs[0]!, env, locals, listType)} ${this.emitExpr(posArgs[1]!, env, locals, listType)})`;
+          }
+          if (key === "Option.isNone" || key === "Option.isSome") {
+            const optType = this.inferType(posArgs[0]!, env, locals);
+            if (optType.kind !== "option") throw new Error(`${key} expects option`);
+            const isNone = `(= ${this.emitExpr(posArgs[0]!, env, locals, optType)} (as None ${formatSmtType(optType)}))`;
+            return key === "Option.isNone" ? isNone : `(not ${isNone})`;
+          }
+          if (key === "Option.withDefault") {
+            const optType = this.inferType(posArgs[0]!, env, locals, expected ? { kind: "option", inner: expected } : undefined);
+            if (optType.kind !== "option") throw new Error("Option.withDefault expects option");
+            const optVar = this.fresh("opt");
+            const optSmt = this.emitExpr(posArgs[0]!, env, locals, optType);
+            const defSmt = this.emitExpr(posArgs[1]!, env, locals, optType.inner);
+            return `(let ((${optVar} ${optSmt})) (ite (= ${optVar} (as None ${formatSmtType(optType)})) ${defSmt} (val ${optVar})))`;
+          }
+          throw new Error(`Unsupported builtin '${key}' in SMT backend`);
         }
         if (expr.callee.kind === "Identifier") {
           const local = locals.get(expr.callee.name);
@@ -829,8 +1029,33 @@ class SmtCompiler {
             bindings: sub.bindings,
           };
         }
-        if (pattern.name === "Yes" || pattern.name === "No") {
+        if (pattern.name === "Yes" || pattern.name === "No" || pattern.name === "Allow") {
           return { cond: `((_ is ${pattern.name}) ${scrut})`, bindings: [] };
+        }
+        if (pattern.name === "Deny" || pattern.name === "AlsoAsk") {
+          const acc = pattern.name === "Deny" ? "ad_deny" : "ad_ask";
+          const sub = this.compilePattern(pattern.args[0]!, `(${acc} ${scrut})`, { kind: "string" });
+          return {
+            cond: sub.cond === "true" ? `((_ is ${pattern.name}) ${scrut})` : `(and ((_ is ${pattern.name}) ${scrut}) ${sub.cond})`,
+            bindings: sub.bindings,
+          };
+        }
+        if (pattern.name === "NoReply" || pattern.name === "Cancelled" || pattern.name === "Revoked") {
+          if (type.kind !== "reply") throw new Error(`${pattern.name} pattern on non-reply type`);
+          return { cond: `(= ${scrut} (as ${pattern.name} ${formatSmtType(type)}))`, bindings: [] };
+        }
+        if (pattern.name === "Answered" || pattern.name === "Refused" || pattern.name === "Broke") {
+          if (type.kind !== "reply") throw new Error(`${pattern.name} pattern on non-reply type`);
+          const repSort = formatSmtType(type);
+          const argSort = pattern.name === "Answered" ? formatSmtType(type.inner) : "String";
+          const acc = pattern.name === "Answered" ? "reply_val" : pattern.name === "Refused" ? "reply_refused" : "reply_broke";
+          const innerType: SmtType = pattern.name === "Answered" ? type.inner : { kind: "string" };
+          const tester = `((_ is (${pattern.name} (${argSort}) ${repSort})) ${scrut})`;
+          const sub = this.compilePattern(pattern.args[0]!, `(${acc} ${scrut})`, innerType);
+          return {
+            cond: sub.cond === "true" ? tester : `(and ${tester} ${sub.cond})`,
+            bindings: sub.bindings,
+          };
         }
         if (pattern.name === "Ok" || pattern.name === "Error") {
           if (type.kind !== "result") throw new Error(`${pattern.name} pattern on non-result type`);
@@ -875,6 +1100,18 @@ class SmtCompiler {
           cond: conds.length === 0 ? "true" : conds.length === 1 ? conds[0]! : `(and ${conds.join(" ")})`,
           bindings,
         };
+      }
+      case "TuplePattern": {
+        if (type.kind !== "tuple") throw new Error("Tuple pattern on non-tuple type");
+        const prefix = type.elements.length === 2 ? "t2" : "t3";
+        const conds: string[] = [];
+        const bindings: { name: string; expr: string; type: SmtType }[] = [];
+        for (let i = 0; i < pattern.elements.length; i++) {
+          const sub = this.compilePattern(pattern.elements[i]!, `(${prefix}_${i} ${scrut})`, type.elements[i]!);
+          if (sub.cond !== "true") conds.push(sub.cond);
+          bindings.push(...sub.bindings);
+        }
+        return { cond: conds.length === 0 ? "true" : conds.length === 1 ? conds[0]! : `(and ${conds.join(" ")})`, bindings };
       }
       case "OrPattern": {
         const alts = pattern.alternatives.map((alt) => this.compilePattern(alt, scrut, type));

@@ -1,0 +1,165 @@
+// Norn core continuation-scheduler invariants: deadline clamping, structured
+// scope cancellation, safe hot-upgrade boundary, and stream cursor compaction (Step 2A).
+//
+// Single source of truth:
+// - Checked by `norn check core/fiber.norn`
+// - Formally proved via Z3 by `norn prove core/fiber.norn`
+// - Compiled to `src/runtime/generated/fiber_core.ts` and wired into `src/runtime/continuation.ts`
+
+// Clamps a request's raw deadline against the enclosing `within` deadline cap.
+// A child request can tighten a deadline, never extend it past its enclosing cap.
+pub let clampDeadline = (rawBy: option<int>, activeCap: option<int>): option<int> =>
+  switch activeCap {
+  | None => rawBy
+  | Some(cap) =>
+    switch rawBy {
+    | None => Some(cap)
+    | Some(raw) => if raw <= cap { Some(raw) } else { Some(cap) }
+    }
+  }
+
+// True iff `targetScope` equals `scopePrefix` or is a strict descendant path (`scopePrefix/...`).
+// Uses `/` delimiter so sibling scopes like `"root/a2"` never collide with `"root/a"`.
+pub let inScope = (targetScope: string, scopePrefix: string): bool =>
+  targetScope == scopePrefix || String.startsWith(targetScope, scopePrefix ++ "/")
+
+// Structured fiber cancellation: the root fiber is never cancelled by nested scope cleanup;
+// every non-root fiber inside `scopePrefix` (or its descendants) is cancelled.
+pub let shouldCancelFiber = (isRoot: bool, fiberScope: string, scopePrefix: string): bool =>
+  !isRoot && inScope(fiberScope, scopePrefix)
+
+// Structured request cancellation: only still-open requests inside `scopePrefix` are cancelled;
+// already-settled requests are never overwritten.
+pub let shouldCancelRequest = (isOpen: bool, reqScope: string, scopePrefix: string): bool =>
+  isOpen && inScope(reqScope, scopePrefix)
+
+// Spawn-owned request cancellation: closes only still-open requests owned by `cancelledSpawnId`.
+pub let shouldCancelSpawnRequest = (
+  isOpen: bool,
+  reqSpawnOwner: option<string>,
+  cancelledSpawnId: string,
+): bool =>
+  isOpen &&
+  switch reqSpawnOwner {
+  | Some(owner) => owner == cancelledSpawnId
+  | None => false
+  }
+
+// Safe code-revision upgrade boundary: only transitions when code actually changed,
+// no upgrade has already occurred in this pass, no non-spawn request is open,
+// and no loop round is actively in flight.
+pub let canUpgradeCode = (
+  codeChanged: bool,
+  alreadyUpgradedThisPass: bool,
+  hasOpenNonSpawnRequest: bool,
+  hasActiveLoopRound: bool,
+): bool =>
+  codeChanged && !alreadyUpgradedThisPass && !hasOpenNonSpawnRequest && !hasActiveLoopRound
+
+// Computes a loop's monotonic effective stream cursor (`max(baseCursor, takenNext)`).
+pub let effectiveLoopCursor = (baseCursor: int, takenNext: option<int>): int =>
+  switch takenNext {
+  | None => baseCursor
+  | Some(next) => if next > baseCursor { next } else { baseCursor }
+  }
+
+// Computes the conservative compaction lower bound across active fibers (`min(prevMin, fiberCursor)`).
+pub let minRetentionCursor = (prevMin: option<int>, fiberCursor: int): int =>
+  switch prevMin {
+  | None => fiberCursor
+  | Some(prev) => if prev <= fiberCursor { prev } else { fiberCursor }
+  }
+
+// ---------------------------------------------------------------------------
+// Formal properties verified universally by `norn prove` (SMT-LIB2 / Z3)
+
+// 1. Clamping never extends a deadline past either `rawBy` or `activeCap`.
+pub let prop_clamp_never_extends = (rawBy: option<int>, activeCap: option<int>): bool =>
+  switch clampDeadline(rawBy, activeCap) {
+  | None => rawBy == None && activeCap == None
+  | Some(clamped) => {
+      let leRaw =
+        switch rawBy {
+        | None => true
+        | Some(raw) => clamped <= raw
+        }
+      let leCap =
+        switch activeCap {
+        | None => true
+        | Some(cap) => clamped <= cap
+        }
+      leRaw && leCap
+    }
+  }
+
+// 2. Clamping with no enclosing cap is the identity function.
+pub let prop_clamp_without_cap_identity = (rawBy: option<int>): bool =>
+  clampDeadline(rawBy, None) == rawBy
+
+// 3. `inScope` is reflexive and covers every direct child path `prefix/child`.
+pub let prop_in_scope_reflexive_and_descendant = (prefix: string, child: string): bool =>
+  inScope(prefix, prefix) && inScope(prefix ++ "/" ++ child, prefix)
+
+// 4. `inScope` never suffers sibling-prefix collision (e.g. `"root/a2"` is not inside `"root/a"`).
+pub let prop_in_scope_no_sibling_collision = (prefix: string, suffix: string): bool =>
+  if String.length(suffix) == 0 || String.startsWith(suffix, "/") {
+    true
+  } else {
+    !inScope(prefix ++ suffix, prefix)
+  }
+
+// 5. Nested scope cancellation NEVER cancels the root fiber.
+pub let prop_root_fiber_never_cancelled = (fiberScope: string, scopePrefix: string): bool =>
+  !shouldCancelFiber(true, fiberScope, scopePrefix)
+
+// 6. Every non-root fiber in `scopePrefix` or its descendants IS cancelled.
+pub let prop_descendant_fiber_cancelled = (scopePrefix: string, child: string): bool =>
+  shouldCancelFiber(false, scopePrefix, scopePrefix) &&
+  shouldCancelFiber(false, scopePrefix ++ "/" ++ child, scopePrefix)
+
+// 7. Already-settled requests are NEVER cancelled again by scope or spawn cleanup.
+pub let prop_settled_request_never_recancelled = (
+  reqScope: string,
+  scopePrefix: string,
+  reqSpawnOwner: option<string>,
+  spawnId: string,
+): bool =>
+  !shouldCancelRequest(false, reqScope, scopePrefix) &&
+  !shouldCancelSpawnRequest(false, reqSpawnOwner, spawnId)
+
+// 8. Hot code upgrade is strictly blocked whenever any non-spawn request is open,
+// any loop round is active, code is unchanged, or an upgrade already ran in this pass.
+pub let prop_upgrade_safe_boundary = (
+  codeChanged: bool,
+  alreadyUpgraded: bool,
+  hasOpenNonSpawn: bool,
+  hasActiveRound: bool,
+): bool =>
+  if !codeChanged || alreadyUpgraded || hasOpenNonSpawn || hasActiveRound {
+    !canUpgradeCode(codeChanged, alreadyUpgraded, hasOpenNonSpawn, hasActiveRound)
+  } else {
+    canUpgradeCode(codeChanged, alreadyUpgraded, hasOpenNonSpawn, hasActiveRound)
+  }
+
+// 9. Effective loop cursor is monotonic with respect to both base and active taken cursor.
+pub let prop_loop_cursor_monotonic = (baseCursor: int, takenNext: option<int>): bool => {
+  let eff = effectiveLoopCursor(baseCursor, takenNext)
+  let geTaken =
+    switch takenNext {
+    | None => true
+    | Some(t) => eff >= t
+    }
+  eff >= baseCursor && geTaken
+}
+
+// 10. Occurrence compaction lower bound never exceeds any participating fiber's cursor,
+// guaranteeing no unconsumed occurrence is ever compacted away.
+pub let prop_compaction_preserves_unconsumed = (prevMin: option<int>, fiberCursor: int): bool => {
+  let bound = minRetentionCursor(prevMin, fiberCursor)
+  let lePrev =
+    switch prevMin {
+    | None => true
+    | Some(p) => bound <= p
+    }
+  bound <= fiberCursor && lePrev
+}

@@ -2,6 +2,13 @@ import type { Argument, AstNode, BinaryOperator, Case, Expression, Lambda, Patte
 import type { Code } from "./code.ts";
 import { match } from "./pattern.ts";
 import { equal, number, show, text, unit, variant, type Closure, type Environments, type Value } from "./value.ts";
+import {
+  gcEnvDecision,
+  mergeSubEnv,
+  nextEnvAfterImport,
+  nextEnvAfterSub,
+  remapCapturedIndex,
+} from "./generated/env_core.ts";
 
 export interface Effect {
   name: string; args: Value[]; labels: Record<string, Value>;
@@ -756,7 +763,9 @@ export function collectEnvironments(machine: Machine): void {
     if (frame.kind === "guard") ids.push(frame.outerEnv);
   }
   const reachable = reachableEnvironments(machine.environments, [machine.control, ...machine.frames], ids);
-  for (const id of Object.keys(machine.environments)) if (!reachable.has(id)) delete machine.environments[id];
+  for (const id of Object.keys(machine.environments)) {
+    if (gcEnvDecision(reachable.has(id)).tag === "CollectEnv") delete machine.environments[id];
+  }
 }
 
 /** A time slice yields a ready machine; it is never a total execution quota. */
@@ -808,8 +817,13 @@ export function captureValue(machine: Machine, value: Value): Value {
 
 function importClosure(machine: Machine, closure: Closure): string {
   const captured = closure.captured!;
+  const keys = Object.keys(captured);
+  const baseNext = machine.nextEnvironment;
   const ids = new Map<string, string>();
-  for (const id of Object.keys(captured)) ids.set(id, `e${machine.nextEnvironment++}`);
+  for (let i = 0; i < keys.length; i++) {
+    ids.set(keys[i]!, `e${remapCapturedIndex(baseNext, i)}`);
+  }
+  machine.nextEnvironment = nextEnvAfterImport(baseNext, keys.length);
   for (const [id, { parent, bindings }] of Object.entries(captured)) {
     machine.environments[ids.get(id)!] = {
       parent: parent === null ? null : ids.get(parent)!,
@@ -851,9 +865,11 @@ export function runPureArgs(code: Code, fn: Value, args: Value[], envSource: Mac
     // GC has left only the result's environments. Existing IDs belong to the
     // caller; newly allocated IDs move back with the result before the next call.
     for (const [id, entry] of Object.entries(sub.environments)) {
-      if (Number(id.slice(1)) >= envSource.nextEnvironment) envSource.environments[id] = entry;
+      if (mergeSubEnv(Number(id.slice(1)), envSource.nextEnvironment).tag === "AdoptIntoParent") {
+        envSource.environments[id] = entry;
+      }
     }
-    envSource.nextEnvironment = sub.nextEnvironment;
+    envSource.nextEnvironment = nextEnvAfterSub(envSource.nextEnvironment, sub.nextEnvironment);
     return sub.control.value;
   }
   if (sub.control.kind === "effect") throw new Error("A pure callback may not perform effects");
