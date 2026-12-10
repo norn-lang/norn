@@ -7,4 +7,9 @@ export {
   type MigrationResult, type MigrationStep, type MovedAddress, type Pass, type PassOptions, type Reply, type Step, type Target, type Waiting,
 } from "./ledger.ts";
 export { Team, type Notice, type TeamEvent } from "./team.ts";
+export {
+  observeLedger, userNodeIds,
+  type ObservedFiberSnapshot, type ObservedLedgerTrace, type ObservedLoopSnapshot, type ObservedRequestSite,
+} from "./trace.ts";
+export { frameCallStack, type TraceEvent, type TraceObserver } from "./machine.ts";
 export { eventKey, show, text, unit, variant, type Json, type Value } from "./value.ts";
