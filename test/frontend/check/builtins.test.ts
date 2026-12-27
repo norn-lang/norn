@@ -43,6 +43,11 @@ test("? mismatches: the operand's family, and the family the function returns", 
     message(`let r = run(@auto, "x")?\nsay(@alice, r.text)`, "try-operand"),
     "expected a reply, option or result before ?, found request<'a>: ? does not wait; wait for the request first, with ->wait?",
   );
+  // ? is exclusively the Try operator, not a participant suffix.
+  assert.equal(
+    message(`run(@auto?, "x")->wait`, "try-operand"),
+    "expected a reply, option or result before ?, found participant: ? only unwraps a reply, option or result; pass participant attributes as key:value or (~key=value)",
+  );
   assert.deepEqual(all(`let f = () => {
   let r = run(@auto, "x")->wait?
   r
