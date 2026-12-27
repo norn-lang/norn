@@ -1455,7 +1455,11 @@ export class Checker {
       if (!this.expect(operand, t.reply(value), node.operand.span, { where: "before ?" })) return value;
     } else {
       const found = printType(shape);
-      const hint = isRequest(shape) ? ": ? does not wait; wait for the request first, with ->wait?" : "";
+      const hint = isRequest(shape)
+        ? ": ? does not wait; wait for the request first, with ->wait?"
+        : shape.tag === "con" && shape.name === "participant"
+          ? ": ? only unwraps a reply, option or result; pass participant attributes as key:value or (~key=value)"
+          : "";
       this.error("try-operand", `expected a reply, option or result before ?, found ${found}${hint}`, node.span, { expected: "reply<'a>, option<'a> or result<'a, 'e>", found });
       return newVar(this.level);
     }
